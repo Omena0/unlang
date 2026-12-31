@@ -48,10 +48,34 @@ fn main() {
             bench(iters);
         }
         Some("analyze") => analyze_check(),
+        Some("seal") => {
+            let path = args.get(2).cloned();
+            let key = args.get(3).and_then(|s| parse_u64(s));
+            match (path, key) {
+                (Some(p), Some(k)) => seal_check(&p, k),
+                _ => {
+                    eprintln!("usage: unlang seal <outfile> <key-u64>");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("runsealed") => {
+            let path = args.get(2).cloned();
+            let key = args.get(3).and_then(|s| parse_u64(s));
+            let n: Option<i64> = args.get(4).and_then(|s| s.parse().ok());
+            match (path, key, n) {
+                (Some(p), Some(k), Some(n)) => run_sealed(&p, k, n),
+                _ => {
+                    eprintln!("usage: unlang runsealed <file> <key-u64> <serial-i64>");
+                    std::process::exit(2);
+                }
+            }
+        }
         Some(other) => {
             eprintln!(
                 "unknown subcommand {other:?}; try `demo`, `vm`, `dump`, `check <n>`, \
-                 `emit <file> [seed]`, `runfile <file> <n>`, `bench [iters]` or `analyze`"
+                 `emit <file> [seed]`, `runfile <file> <n>`, `bench [iters]`, `analyze`, \
+                 `seal <file> <key>` or `runsealed <file> <key> <n>`"
             );
             std::process::exit(2);
         }
@@ -202,6 +226,57 @@ fn bench(iters: u32) {
         "  client startup overhead   : {:.3} ms  (budget ~3 s: {})",
         client_budget * 1e3,
         if client_budget < 3.0 { "OK" } else { "OVER" }
+    );
+}
+
+/// Parse a u64 written as decimal or `0x`-prefixed hex.
+fn parse_u64(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+/// Seal a production keycheck artifact under a symmetric key — the server step
+/// that ships confidential bytes. The blob reveals nothing without the key.
+fn seal_check(path: &str, key: u64) {
+    let (module, _) = build_check();
+    let artifact = lower_module(&module, GenOptions::production(0xA5A5));
+    let blob = unlang_vm::seal(&artifact, &unlang_vm::DevKey(key));
+    if let Err(e) = std::fs::write(path, &blob) {
+        eprintln!("failed to write {path}: {e}");
+        std::process::exit(1);
+    }
+    println!(
+        "sealed {path}: {} bytes (obfuscation-grade XOR; key custody is the real guarantee)",
+        blob.len()
+    );
+}
+
+/// Unseal a blob with a key and run the check — the client step. A wrong key
+/// fails the integrity check instead of running garbage.
+fn run_sealed(path: &str, key: u64, n: i64) {
+    let blob = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let artifact = match unlang_vm::unseal(&blob, &unlang_vm::DevKey(key)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("cannot unseal {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(n as u64, IntWidth::I64)]);
+    let accepted = matches!(obs.ret, Some(Value::Bool(true)));
+    println!(
+        "runsealed {path} check({n}) = {} (ret {:?})",
+        if accepted { "ACCEPTED" } else { "rejected" },
+        obs.ret
     );
 }
 

@@ -8,6 +8,7 @@
 pub mod artifact;
 pub mod exec;
 pub mod fault;
+pub mod seal;
 pub mod serialize;
 
 pub use artifact::{
@@ -16,6 +17,7 @@ pub use artifact::{
 };
 pub use exec::{Fault, Vm};
 pub use fault::FaultReporter;
+pub use seal::{seal, unseal, DevKey, KeyProvider, SealError};
 pub use serialize::{decode, encode, DecodeError};
 
 use unlang_rtcore::{BuiltinHost, Host, HostEvent, Value};
