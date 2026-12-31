@@ -371,7 +371,7 @@ fn seal_check(path: &str, key: u64) {
         std::process::exit(1);
     }
     println!(
-        "sealed {path}: {} bytes (ChaCha20; key custody is the real guarantee)",
+        "sealed {path}: {} bytes (ChaCha20-Poly1305 AEAD; key custody is the real guarantee)",
         blob.len()
     );
 }

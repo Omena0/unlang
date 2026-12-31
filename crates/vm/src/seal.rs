@@ -28,8 +28,8 @@ use crate::Artifact;
 use unlang_rtcore::rng::SplitMix64;
 
 const MAGIC: [u8; 4] = *b"ULS1";
-const VERSION: u8 = 2; // v2: ChaCha20 keystream (v1 was SplitMix64 XOR)
-const TAG_LEN: usize = 8;
+const VERSION: u8 = 3; // v3: ChaCha20-Poly1305 AEAD (v2 ChaCha20+hash, v1 XOR)
+const TAG_LEN: usize = 16;
 
 /// Supplies the symmetric key used to seal/unseal an artifact. The security of
 /// the whole scheme reduces to where this key comes from (see module docs).
@@ -87,19 +87,167 @@ impl core::fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
-/// A self-rolled, non-cryptographic 64-bit hash (FNV-1a core with a SplitMix
-/// finalizer). Used only as an integrity/consistency tag — NOT a MAC.
-fn hash64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3); // FNV prime
+// ---- Poly1305 (RFC 8439) ---------------------------------------------------
+//
+// One-time authenticator over a 32-byte key (r‖s). 130-bit modular arithmetic
+// via five 26-bit limbs (the "donna" formulation). Produces a 16-byte tag.
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn poly1305(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
+    // Load and clamp r into 26-bit limbs.
+    let r0 = le32(&key[0..]) & 0x3ff_ffff;
+    let r1 = (le32(&key[3..]) >> 2) & 0x3ff_ff03;
+    let r2 = (le32(&key[6..]) >> 4) & 0x3ff_c0ff;
+    let r3 = (le32(&key[9..]) >> 6) & 0x3f0_3fff;
+    let r4 = (le32(&key[12..]) >> 8) & 0x00f_ffff;
+    let (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5);
+
+    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (0u32, 0u32, 0u32, 0u32, 0u32);
+
+    let mut i = 0;
+    while i < msg.len() {
+        let n = (msg.len() - i).min(16);
+        let mut block = [0u8; 16];
+        block[..n].copy_from_slice(&msg[i..i + n]);
+        // The appended 1 bit: at bit 2^128 for a full block (limb h4 bit 24),
+        // or just past the data for a final short block.
+        let hibit = if n == 16 {
+            1 << 24
+        } else {
+            block[n] = 1;
+            0
+        };
+
+        h0 += le32(&block[0..]) & 0x3ff_ffff;
+        h1 += (le32(&block[3..]) >> 2) & 0x3ff_ffff;
+        h2 += (le32(&block[6..]) >> 4) & 0x3ff_ffff;
+        h3 += (le32(&block[9..]) >> 6) & 0x3ff_ffff;
+        h4 += (le32(&block[12..]) >> 8) | hibit;
+
+        // h *= r  mod 2^130-5
+        let d0 = h0 as u64 * r0 as u64
+            + h1 as u64 * s4 as u64
+            + h2 as u64 * s3 as u64
+            + h3 as u64 * s2 as u64
+            + h4 as u64 * s1 as u64;
+        let d1 = h0 as u64 * r1 as u64
+            + h1 as u64 * r0 as u64
+            + h2 as u64 * s4 as u64
+            + h3 as u64 * s3 as u64
+            + h4 as u64 * s2 as u64;
+        let d2 = h0 as u64 * r2 as u64
+            + h1 as u64 * r1 as u64
+            + h2 as u64 * r0 as u64
+            + h3 as u64 * s4 as u64
+            + h4 as u64 * s3 as u64;
+        let d3 = h0 as u64 * r3 as u64
+            + h1 as u64 * r2 as u64
+            + h2 as u64 * r1 as u64
+            + h3 as u64 * r0 as u64
+            + h4 as u64 * s4 as u64;
+        let d4 = h0 as u64 * r4 as u64
+            + h1 as u64 * r3 as u64
+            + h2 as u64 * r2 as u64
+            + h3 as u64 * r1 as u64
+            + h4 as u64 * r0 as u64;
+
+        let mut c;
+        c = d0 >> 26;
+        h0 = d0 as u32 & 0x3ff_ffff;
+        let d1 = d1 + c;
+        c = d1 >> 26;
+        h1 = d1 as u32 & 0x3ff_ffff;
+        let d2 = d2 + c;
+        c = d2 >> 26;
+        h2 = d2 as u32 & 0x3ff_ffff;
+        let d3 = d3 + c;
+        c = d3 >> 26;
+        h3 = d3 as u32 & 0x3ff_ffff;
+        let d4 = d4 + c;
+        c = d4 >> 26;
+        h4 = d4 as u32 & 0x3ff_ffff;
+        h0 += (c as u32) * 5;
+        c = (h0 >> 26) as u64;
+        h0 &= 0x3ff_ffff;
+        h1 += c as u32;
+
+        i += n;
     }
-    // Avalanche the result so small inputs still differ widely.
-    let mut z = h;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+
+    // Full carry.
+    let mut c;
+    c = h1 >> 26;
+    h1 &= 0x3ff_ffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ff_ffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ff_ffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ff_ffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ff_ffff;
+    h1 += c;
+
+    // Compute h + -p (i.e. h - p) and select if no borrow (h >= p).
+    let mut g0 = h0.wrapping_add(5);
+    c = g0 >> 26;
+    g0 &= 0x3ff_ffff;
+    let mut g1 = h1 + c;
+    c = g1 >> 26;
+    g1 &= 0x3ff_ffff;
+    let mut g2 = h2 + c;
+    c = g2 >> 26;
+    g2 &= 0x3ff_ffff;
+    let mut g3 = h3 + c;
+    c = g3 >> 26;
+    g3 &= 0x3ff_ffff;
+    let g4 = (h4 + c).wrapping_sub(1 << 26);
+
+    // mask = 0xffffffff if g4 did NOT borrow (h >= p), else 0.
+    let mask = (g4 >> 31).wrapping_sub(1);
+    let nmask = !mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
+
+    // Serialize h to 4 x 32-bit words, then add s.
+    let f0 = (h0 | (h1 << 26)) as u64;
+    let f1 = ((h1 >> 6) | (h2 << 20)) as u64;
+    let f2 = ((h2 >> 12) | (h3 << 14)) as u64;
+    let f3 = ((h3 >> 18) | (h4 << 8)) as u64;
+
+    let mut acc;
+    let mut out = [0u8; 16];
+    acc = f0 + le32(&key[16..]) as u64;
+    out[0..4].copy_from_slice(&(acc as u32).to_le_bytes());
+    acc = f1 + le32(&key[20..]) as u64 + (acc >> 32);
+    out[4..8].copy_from_slice(&(acc as u32).to_le_bytes());
+    acc = f2 + le32(&key[24..]) as u64 + (acc >> 32);
+    out[8..12].copy_from_slice(&(acc as u32).to_le_bytes());
+    acc = f3 + le32(&key[28..]) as u64 + (acc >> 32);
+    out[12..16].copy_from_slice(&(acc as u32).to_le_bytes());
+    out
+}
+
+/// Constant-time 16-byte comparison.
+fn ct_eq16(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 16 || b.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 // ---- ChaCha20 (RFC 8439) ---------------------------------------------------
@@ -164,11 +312,11 @@ struct Keystream {
 }
 
 impl Keystream {
-    fn new(key: [u8; 32], nonce: [u8; 12]) -> Self {
+    fn new(key: [u8; 32], nonce: [u8; 12], counter: u32) -> Self {
         Keystream {
             key,
             nonce,
-            counter: 0,
+            counter,
             block: [0; 64],
             used: 64,
         }
@@ -197,32 +345,58 @@ fn nonce12(seed: u64) -> [u8; 12] {
     n
 }
 
-/// Seal an artifact into a transmittable blob under `key.key()`.
+/// The Poly1305 one-time key for (key, nonce): first 32 bytes of ChaCha20
+/// keystream block 0 (RFC 8439 §2.6).
+fn poly_key(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32] {
+    let block = chacha20_block(key, 0, nonce);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&block[..32]);
+    otk
+}
+
+/// Poly1305 MAC input for AEAD with empty AAD (RFC 8439 §2.8):
+/// `ciphertext ‖ pad16(ciphertext) ‖ 0u64 ‖ len(ciphertext) as u64 LE`.
+fn aead_mac(ciphertext: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(ciphertext.len() + 32);
+    m.extend_from_slice(ciphertext);
+    if ciphertext.len() % 16 != 0 {
+        m.resize(m.len() + (16 - ciphertext.len() % 16), 0);
+    }
+    m.extend_from_slice(&0u64.to_le_bytes()); // AAD length (none)
+    m.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    m
+}
+
+/// Seal an artifact into a transmittable blob under `key.key()` using
+/// ChaCha20-Poly1305 AEAD.
 ///
-/// Layout: `ULS1` + version + nonce(8, little-endian) + ciphertext, where the
-/// ciphertext is `keystream(key, nonce) XOR ( tag(8) || payload )`, `payload`
-/// is [`serialize::encode`], and `tag` is [`hash64`] of the payload. The nonce
-/// is the artifact's generation seed, so distinct production builds get
-/// distinct keystreams.
+/// Layout: `ULS1` + version + nonce(8, little-endian) + ciphertext + tag(16).
+/// The ciphertext is ChaCha20(payload) with the data counter starting at 1,
+/// `payload` is [`serialize::encode`], and `tag` is Poly1305 over the AEAD MAC
+/// input keyed by block 0. The nonce is the artifact's generation seed.
 pub fn seal(artifact: &Artifact, key: &dyn KeyProvider) -> Vec<u8> {
     let payload = serialize::encode(artifact);
-    let nonce = artifact.meta.seed;
+    let seed = artifact.meta.seed;
+    let k = key.key();
+    let nonce = nonce12(seed);
 
-    let mut plain = Vec::with_capacity(TAG_LEN + payload.len());
-    plain.extend_from_slice(&hash64(&payload).to_le_bytes());
-    plain.extend_from_slice(&payload);
+    let mut ct = payload;
+    Keystream::new(k, nonce, 1).xor(&mut ct);
 
-    Keystream::new(key.key(), nonce12(nonce)).xor(&mut plain);
+    let tag = poly1305(&aead_mac(&ct), &poly_key(&k, &nonce));
 
-    let mut out = Vec::with_capacity(4 + 1 + 8 + plain.len());
+    let mut out = Vec::with_capacity(4 + 1 + 8 + ct.len() + TAG_LEN);
     out.extend_from_slice(&MAGIC);
     out.push(VERSION);
-    out.extend_from_slice(&nonce.to_le_bytes());
-    out.extend_from_slice(&plain);
+    out.extend_from_slice(&seed.to_le_bytes());
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
     out
 }
 
-/// Unseal a blob produced by [`seal`] with the matching key.
+/// Unseal a blob produced by [`seal`] with the matching key. The Poly1305 tag
+/// is verified (constant-time) before decryption; a wrong key, corruption or
+/// forgery fails with [`SealError::IntegrityFailed`].
 pub fn unseal(bytes: &[u8], key: &dyn KeyProvider) -> Result<Artifact, SealError> {
     const HEADER: usize = 4 + 1 + 8;
     if bytes.len() < HEADER + TAG_LEN {
@@ -237,20 +411,21 @@ pub fn unseal(bytes: &[u8], key: &dyn KeyProvider) -> Result<Artifact, SealError
     }
     let mut nonce_bytes = [0u8; 8];
     nonce_bytes.copy_from_slice(&bytes[5..13]);
-    let nonce = u64::from_le_bytes(nonce_bytes);
+    let seed = u64::from_le_bytes(nonce_bytes);
+    let nonce = nonce12(seed);
+    let k = key.key();
 
-    let mut plain = bytes[HEADER..].to_vec();
-    Keystream::new(key.key(), nonce12(nonce)).xor(&mut plain);
+    let ct = &bytes[HEADER..bytes.len() - TAG_LEN];
+    let tag = &bytes[bytes.len() - TAG_LEN..];
 
-    let mut tag_bytes = [0u8; 8];
-    tag_bytes.copy_from_slice(&plain[..TAG_LEN]);
-    let expected = u64::from_le_bytes(tag_bytes);
-    let payload = &plain[TAG_LEN..];
-    if hash64(payload) != expected {
+    let expected = poly1305(&aead_mac(ct), &poly_key(&k, &nonce));
+    if !ct_eq16(&expected, tag) {
         return Err(SealError::IntegrityFailed);
     }
 
-    serialize::decode(payload).map_err(SealError::Decode)
+    let mut payload = ct.to_vec();
+    Keystream::new(k, nonce, 1).xor(&mut payload);
+    serialize::decode(&payload).map_err(SealError::Decode)
 }
 
 #[cfg(test)]
@@ -298,6 +473,23 @@ mod tests {
                 total_states: 2,
             },
         }
+    }
+
+    #[test]
+    fn poly1305_rfc8439_vector() {
+        // RFC 8439 section 2.5.2 known-answer test.
+        let key: [u8; 32] = [
+            0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5,
+            0x06, 0xa8, 0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf,
+            0x41, 0x49, 0xf5, 0x1b,
+        ];
+        let msg = b"Cryptographic Forum Research Group";
+        let tag = poly1305(msg, &key);
+        let expected: [u8; 16] = [
+            0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6, 0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01,
+            0x27, 0xa9,
+        ];
+        assert_eq!(tag, expected, "Poly1305 does not match RFC 8439");
     }
 
     #[test]
