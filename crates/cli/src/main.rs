@@ -16,11 +16,74 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("demo") | None => demo(),
         Some("vm") => vm_demo(),
+        Some("dump") => dump_check(),
+        Some("check") => {
+            let n: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                eprintln!("usage: unlang check <serial-as-i64>");
+                std::process::exit(2);
+            });
+            run_check(n);
+        }
         Some(other) => {
-            eprintln!("unknown subcommand {other:?}; try `demo` or `vm`");
+            eprintln!("unknown subcommand {other:?}; try `demo`, `vm`, `dump` or `check <n>`");
             std::process::exit(2);
         }
     }
+}
+
+// ---- a "secret" serial-key check, for the reverse-engineering exercise -----
+//
+// fn check(serial) -> bool { ((serial ^ K) + ADD) == TARGET }
+// The accepted serial is hidden only inside the generated artifact.
+
+const CHECK_K: i64 = 0x9E37_79B1;
+const CHECK_ADD: i64 = 1337;
+const CHECK_TARGET: i64 = 1_083_886_743;
+
+fn build_check() -> (Module, FuncRef) {
+    use unlang_ir::builder::shorthand::{BOOL, I64 as TI64};
+    use unlang_ir::CmpOp;
+    let mut m = ModuleBuilder::new("keycheck");
+    let mut f = m.begin_func("check", &[TI64], BOOL, SecurityLevel::Max);
+    let serial = f.params()[0];
+    let k = f.iconst(CHECK_K, IntWidth::I64);
+    let a = f.int_bin(IntBinOp::Xor, serial, k);
+    let add = f.iconst(CHECK_ADD, IntWidth::I64);
+    let b = f.int_bin(IntBinOp::Add, a, add);
+    let target = f.iconst(CHECK_TARGET, IntWidth::I64);
+    let r = f.icmp(CmpOp::Eq, b, target);
+    f.ret(Some(r));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+/// Dump the *obfuscated, name-stripped* artifact — the attacker's view.
+fn dump_check() {
+    let (module, _) = build_check();
+    let artifact = lower_module(&module, GenOptions::production(0xA5A5));
+    println!("// obfuscated artifact for a serial-key check (production build)");
+    println!("// {} program(s)\n", artifact.programs.len());
+    for (i, p) in artifact.programs.iter().enumerate() {
+        println!(
+            "program #{i}: entry=state{} slots={} states={}",
+            p.entry,
+            p.n_slots,
+            p.states.len()
+        );
+        for (si, st) in p.states.iter().enumerate() {
+            println!("  state{si:>2}: {:?}  ->  {:?}", st.effect, st.control);
+        }
+    }
+}
+
+/// Run the key check on a candidate serial.
+fn run_check(n: i64) {
+    let (module, r) = build_check();
+    let artifact = lower_module(&module, GenOptions::production(0xA5A5));
+    let obs = unlang_vm::observe(&artifact, unlang_vm::ProgramId(r.0), &[Value::Int(n as u64, IntWidth::I64)]);
+    let accepted = matches!(obs.ret, Some(Value::Bool(true)));
+    println!("check({n}) = {} (ret {:?})", if accepted { "ACCEPTED" } else { "rejected" }, obs.ret);
 }
 
 /// Build `fn main() { print_i64(sum(1..=n)); }`-style demo module.
