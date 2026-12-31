@@ -163,7 +163,7 @@ fn dissolve_comparisons(p: &mut Program, _rng: &mut SplitMix64) {
                     b,
                 },
                 Control::Next(t),
-            ) => (*dst, *op, *width, a.clone(), b.clone(), *t),
+            ) => (*dst, *op, *width, *a, *b, *t),
             _ => continue,
         };
 
@@ -361,7 +361,7 @@ fn entangle_live(p: &mut Program, rng: &mut SplitMix64) {
             (
                 NanoOp::IntBin { dst, op, width, a, b },
                 Control::Next(t),
-            ) => (*op, *width, a.clone(), b.clone(), *dst, *t),
+            ) => (*op, *width, *a, *b, *dst, *t),
             _ => continue,
         };
         // Roughly one in three, for structural variety.
