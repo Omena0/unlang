@@ -227,6 +227,84 @@ fn verify_io() {
     assert_verified(verify_cases(&m, &a, r, &[vec![]]));
 }
 
+// ---- obfuscation / diversity ---------------------------------------------
+
+fn gen_obf(module: &Module, seed: u64) -> vm::Artifact {
+    lower_module(module, GenOptions::production(seed))
+}
+
+#[test]
+fn obfuscated_programs_still_match_oracle() {
+    // Straight-line programs: random inputs.
+    let straight: [(fn() -> (Module, FuncRef), u64); 3] =
+        [(build_add, 11), (build_abs, 12), (build_amix, 13)];
+    for (build, seed) in straight {
+        let (m, r) = build();
+        let a = gen_obf(&m, seed);
+        assert_verified(verify_random(&m, &a, r, 300, seed));
+    }
+
+    // Control-flow / recursive programs: bounded explicit cases.
+    let (m, r) = build_sum();
+    let a = gen_obf(&m, 20);
+    let sum_cases: Vec<Vec<Value>> =
+        [0i64, 1, 2, 10, 100, 1000, -5].iter().map(|&n| vec![i64v(n)]).collect();
+    assert_verified(verify_cases(&m, &a, r, &sum_cases));
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[i64v(100)]).ret, Some(i64v(5050)));
+
+    let (m, r) = build_factorial();
+    let a = gen_obf(&m, 21);
+    let fac_cases: Vec<Vec<Value>> =
+        [0i64, 1, 5, 10, 12].iter().map(|&n| vec![i64v(n)]).collect();
+    assert_verified(verify_cases(&m, &a, r, &fac_cases));
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[i64v(10)]).ret, Some(i64v(3628800)));
+
+    // I/O ordering must survive obfuscation.
+    let (m, r) = build_io();
+    let a = gen_obf(&m, 22);
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[]).output, b"11\n22\n");
+    assert_verified(verify_cases(&m, &a, r, &[vec![]]));
+}
+
+#[test]
+fn different_seeds_produce_distinct_artifacts() {
+    let (m, _) = build_sum();
+    let a = gen_obf(&m, 1);
+    let b = gen_obf(&m, 2);
+    let report = crate::compare(&a, &b);
+    assert!(
+        report.distinct(),
+        "two seeds produced structurally identical artifacts: fp {} == {}",
+        report.fingerprint_a,
+        report.fingerprint_b
+    );
+}
+
+#[test]
+fn obfuscation_adds_structural_noise() {
+    // Distractor injection must grow the state/slot counts versus the plain
+    // lowering, while behaviour is unchanged (checked above).
+    let (m, _) = build_sum();
+    let plain = crate::measure(&gen(&m));
+    let obf = crate::measure(&gen_obf(&m, 7));
+    assert!(
+        obf.total_states > plain.total_states,
+        "obfuscation did not add states ({} !> {})",
+        obf.total_states,
+        plain.total_states
+    );
+    assert!(obf.total_slots > plain.total_slots);
+}
+
+#[test]
+fn debug_builds_are_reproducible() {
+    // Same seed + same source must produce an identical artifact (invariant 15).
+    let (m, _) = build_amix();
+    let a = gen_obf(&m, 999);
+    let b = gen_obf(&m, 999);
+    assert_eq!(crate::fingerprint(&a), crate::fingerprint(&b));
+}
+
 #[test]
 fn amix_i32_edges() {
     // Explicit nasty cases: div-by-zero (defined as 0), INT_MIN / -1 wrap.

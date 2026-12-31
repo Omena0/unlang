@@ -9,7 +9,7 @@ use unlang_ir::builder::shorthand::{I64, VOID};
 use unlang_ir::builder::ModuleBuilder;
 use unlang_ir::{CmpOp, FuncRef, FuncType, IntBinOp, IntWidth, Module, SecurityLevel};
 use unlang_reference::{run_func, Value};
-use unlang_vmgen::{lower_module, verify_cases, GenOptions};
+use unlang_vmgen::{compare, lower_module, verify_cases, GenOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -102,4 +102,23 @@ fn vm_demo() {
     let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(100, IntWidth::I64)]);
     print!("{}", String::from_utf8_lossy(&obs.output));
     println!("ret = {:?}, fault = {:?}", obs.ret, obs.fault);
+
+    // Two production builds of the same source: structurally diverse, yet both
+    // still run identically.
+    let prod_a = lower_module(&module, GenOptions::production(1));
+    let prod_b = lower_module(&module, GenOptions::production(2));
+    let div = compare(&prod_a, &prod_b);
+    println!("\n--- diversity of two production builds (seeds 1, 2) ---");
+    println!(
+        "build A: {} states, {} slots, fingerprint {:016x}",
+        div.metrics_a.total_states, div.metrics_a.total_slots, div.fingerprint_a
+    );
+    println!(
+        "build B: {} states, {} slots, fingerprint {:016x}",
+        div.metrics_b.total_states, div.metrics_b.total_slots, div.fingerprint_b
+    );
+    println!("structurally distinct: {}", div.distinct());
+    let ra = unlang_vm::observe_entry(&prod_a, &[Value::Int(100, IntWidth::I64)]).ret;
+    let rb = unlang_vm::observe_entry(&prod_b, &[Value::Int(100, IntWidth::I64)]).ret;
+    println!("both still compute n=100 -> {ra:?} / {rb:?}");
 }

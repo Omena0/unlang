@@ -24,6 +24,9 @@ pub struct GenOptions {
     pub seed: u64,
     /// Debug build: keep names, deterministic, print-friendly.
     pub debug: bool,
+    /// Apply the diversity/obfuscation passes. Off by default so debug
+    /// artifacts stay close to the IR; production builds turn it on.
+    pub obfuscate: bool,
 }
 
 impl Default for GenOptions {
@@ -31,17 +34,39 @@ impl Default for GenOptions {
         GenOptions {
             seed: 0,
             debug: true,
+            obfuscate: false,
+        }
+    }
+}
+
+impl GenOptions {
+    /// A production profile: fresh seed, no debug names, obfuscation on.
+    pub fn production(seed: u64) -> Self {
+        GenOptions {
+            seed,
+            debug: false,
+            obfuscate: true,
         }
     }
 }
 
 /// Lower a whole module into a verifiable artifact.
 pub fn lower_module(module: &Module, opts: GenOptions) -> Artifact {
-    let programs: Vec<Program> = module
+    let mut programs: Vec<Program> = module
         .funcs
         .iter()
         .map(|f| lower_function(f, opts))
         .collect();
+
+    if opts.obfuscate {
+        use unlang_rtcore::rng::SplitMix64;
+        for (i, p) in programs.iter_mut().enumerate() {
+            // Derive a distinct, reproducible sub-seed per program so programs
+            // diversify independently yet the whole build stays seed-driven.
+            let mut rng = SplitMix64::new(opts.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            crate::obfuscate::obfuscate_program(p, &mut rng);
+        }
+    }
 
     let globals: Vec<GlobalInit> = module
         .globals
