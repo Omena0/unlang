@@ -50,6 +50,7 @@ fn main() {
         Some("analyze") => analyze_check(),
         Some("crack") => crack_check(),
         Some("crackhash") => crack_hashcheck(),
+        Some("serve") => serve_demo(),
         Some("seal") => {
             let path = args.get(2).cloned();
             let key = args.get(3).and_then(|s| parse_u64(s));
@@ -77,7 +78,8 @@ fn main() {
             eprintln!(
                 "unknown subcommand {other:?}; try `demo`, `vm`, `dump`, `check <n>`, \
                  `emit <file> [seed]`, `runfile <file> <n>`, `bench [iters]`, `analyze`, \
-                 `seal <file> <key>` or `runsealed <file> <key> <n>`"
+                 `crack`, `crackhash`, `serve`, `seal <file> <key>` or \
+                 `runsealed <file> <key> <n>`"
             );
             std::process::exit(2);
         }
@@ -228,6 +230,74 @@ fn bench(iters: u32) {
         "  client startup overhead   : {:.3} ms  (budget ~3 s: {})",
         client_budget * 1e3,
         if client_budget < 3.0 { "OK" } else { "OVER" }
+    );
+}
+
+/// Demonstrate the online-mode server end to end, in-process: assemble a dev
+/// server, have a client fetch a sealed artifact, unseal it with the client's
+/// custody key and run it — then show a banned client is refused.
+fn serve_demo() {
+    use unlang_server::{
+        Attestation, BindOnFirstUse, ClientId, CompileTarget, DevKeyStore, FetchRequest, Hwid,
+        KeyStore, MemBanList, ModuleCompiler, NonEmptyAttestor, Server,
+    };
+
+    const MASTER: u64 = 0xBADC_0FFEE;
+    let (module, _) = build_check();
+    let server = Server::new(
+        Box::new(ModuleCompiler::new().with("keycheck", module)),
+        Box::new(DevKeyStore::new(MASTER)),
+        Box::new(BindOnFirstUse::new()),
+        Box::new(NonEmptyAttestor),
+        Box::new(MemBanList::new()),
+    );
+
+    let req = FetchRequest {
+        client: ClientId::new("alice"),
+        hwid: Hwid("HW-ALICE".into()),
+        attestation: Attestation { quote: vec![1, 2, 3] },
+        target: CompileTarget::named("keycheck"),
+    };
+
+    println!("online-mode server demo (in-process):\n");
+    match server.handle_fetch(&req) {
+        Ok(resp) => {
+            println!("  server -> alice: sealed artifact, {} bytes", resp.sealed.len());
+            // Client side: obtain the key from custody (here the same keystore)
+            // and unseal + run.
+            let key = DevKeyStore::new(MASTER).key_for(&req.client);
+            match unlang_vm::unseal(&resp.sealed, &key) {
+                Ok(artifact) => {
+                    let obs = unlang_vm::observe_entry(
+                        &artifact,
+                        &[Value::Int(3_735_928_559, IntWidth::I64)],
+                    );
+                    let ok = matches!(obs.ret, Some(Value::Bool(true)));
+                    println!("  alice unseals + runs check(0xDEADBEEF): {}", if ok { "ACCEPTED" } else { "WRONG" });
+                }
+                Err(e) => println!("  alice could not unseal: {e}"),
+            }
+        }
+        Err(e) => println!("  fetch refused: {e}"),
+    }
+
+    // A client caught reverse-engineering is cut off.
+    server.report_reverse_engineering(ClientId::new("mallory"), "debugger/memory-dump detected");
+    let mal = FetchRequest {
+        client: ClientId::new("mallory"),
+        hwid: Hwid("HW-MAL".into()),
+        attestation: Attestation { quote: vec![9] },
+        target: CompileTarget::named("keycheck"),
+    };
+    match server.handle_fetch(&mal) {
+        Ok(_) => println!("  mallory fetch: UNEXPECTEDLY served"),
+        Err(e) => println!("  mallory fetch: refused ({e})"),
+    }
+
+    println!(
+        "\n  seams exercised: compile (diversified per request), key custody,\n  \
+         attestation, HWID bind-on-first-use, banning. Each is a swappable trait;\n  \
+         a network front-end just calls Server::handle_fetch."
     );
 }
 

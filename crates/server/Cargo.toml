@@ -1,0 +1,13 @@
+[package]
+name = "unlang-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transport-agnostic online-mode server: compiles, seals, and serves diversified artifacts with key custody, HWID, attestation and banning seams."
+
+[dependencies]
+unlang-ir.workspace = true
+unlang-rtcore.workspace = true
+unlang-vm.workspace = true
+unlang-vmgen.workspace = true

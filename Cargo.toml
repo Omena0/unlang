@@ -6,6 +6,7 @@ members = [
     "crates/reference",
     "crates/vm",
     "crates/vmgen",
+    "crates/server",
     "crates/cli",
 ]
 
@@ -20,6 +21,7 @@ unlang-rtcore = { path = "crates/rtcore" }
 unlang-reference = { path = "crates/reference" }
 unlang-vm = { path = "crates/vm" }
 unlang-vmgen = { path = "crates/vmgen" }
+unlang-server = { path = "crates/server" }
 
 [profile.release]
 opt-level = 3
