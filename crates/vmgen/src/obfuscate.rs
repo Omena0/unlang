@@ -29,6 +29,11 @@ pub fn obfuscate_program(p: &mut Program, rng: &mut SplitMix64) {
     // then add noise and renumber.
     encode_constants(p, rng);
     dissolve_comparisons(p, rng);
+    // Entangle junk into live values and add one-sided opaque branches *before*
+    // the MBA pass, so their helper ops dissolve too.
+    entangle_live(p, rng);
+    let branches = (p.states.len() as u32 / 8).max(1);
+    insert_opaque_branches(p, rng, branches);
     substitute_ops(p, rng);
     let distractors = (p.states.len() as u32 / 2).max(1);
     insert_distractors(p, rng, distractors);
@@ -332,6 +337,114 @@ fn splice_chain(p: &mut Program, first: usize, target: StateId, chain: Vec<NanoO
             effect,
             control: Control::Next(next),
         });
+    }
+}
+
+// ---- live-value entanglement ----------------------------------------------
+//
+// Plain distractors write slots nothing reads, so dead-slot def-use analysis
+// drops them for free. Instead, fold a provably-zero term into a *live* result:
+// for `dst = a op b`, compute it into a temp and then `dst = tmp + z`, where
+//
+//   z = (s & 1) * ((s & 1) ^ 1)   == 0 for every s
+//
+// (a bit ANDed with its own complement is always 0). Now `dst` — which real
+// code reads — genuinely depends on `z` and on the arbitrary slot `s`, so the
+// junk cannot be pruned without first proving the opaque identity `z ≡ 0`.
+// Reading any slot is safe (unwritten slots read as 0), and z is 0 regardless,
+// so correctness holds unconditionally.
+
+fn entangle_live(p: &mut Program, rng: &mut SplitMix64) {
+    let original = p.states.len();
+    for i in 0..original {
+        let (op, w, a, b, dst, target) = match (&p.states[i].effect, &p.states[i].control) {
+            (
+                NanoOp::IntBin { dst, op, width, a, b },
+                Control::Next(t),
+            ) => (*op, *width, a.clone(), b.clone(), *dst, *t),
+            _ => continue,
+        };
+        // Roughly one in three, for structural variety.
+        if rng.below(3) != 0 {
+            continue;
+        }
+
+        let src = Operand::Slot(rng.below(p.n_slots as u64) as SlotId);
+        let tmp = alloc_slot(p);
+        let b0 = alloc_slot(p);
+        let b1 = alloc_slot(p);
+        let z = alloc_slot(p);
+        let one = Operand::Imm(1);
+
+        let chain = vec![
+            ib(tmp, op, w, a, b),
+            ib(b0, IntBinOp::And, w, src, one),
+            ib(b1, IntBinOp::Xor, w, Operand::Slot(b0), one),
+            ib(z, IntBinOp::Mul, w, Operand::Slot(b0), Operand::Slot(b1)),
+            ib(dst, IntBinOp::Add, w, Operand::Slot(tmp), Operand::Slot(z)),
+        ];
+        splice_chain(p, i, target, chain);
+    }
+}
+
+// ---- opaque branches -------------------------------------------------------
+//
+// Insert a branch whose predicate is always nonzero: `c = s | 1` (odd for any
+// s), so control always takes the `nz` edge back to the real successor. The
+// never-taken `z` edge leads to a junk state that writes only a fresh slot and
+// also rejoins the successor — harmless even if the opacity analysis were wrong.
+// The predicate is computed in its own `Next`-controlled state so the later MBA
+// pass dissolves the `| 1`. This forces a simplifier to prove one-sidedness
+// rather than read straight-line control flow.
+
+fn insert_opaque_branches(p: &mut Program, rng: &mut SplitMix64, count: u32) {
+    for _ in 0..count {
+        let candidates: Vec<usize> = p
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.control, Control::Next(_)))
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            break;
+        }
+        let pick = candidates[rng.below(candidates.len() as u64) as usize];
+        let target = match p.states[pick].control {
+            Control::Next(t) => t,
+            _ => unreachable!(),
+        };
+
+        let src = Operand::Slot(rng.below(p.n_slots as u64) as SlotId);
+        let c = alloc_slot(p);
+        let scratch = alloc_slot(p);
+        let junk_a = Operand::Slot(rng.below(p.n_slots as u64) as SlotId);
+        let junk_b = Operand::Slot(rng.below(p.n_slots as u64) as SlotId);
+
+        // Junk successor (never executed; writes only `scratch`).
+        let junk_index = p.states.len() as StateId;
+        p.states.push(State {
+            effect: ib(scratch, IntBinOp::Xor, IntWidth::I64, junk_a, junk_b),
+            control: Control::Next(target),
+        });
+
+        // Predicate `c = s | 1`, then the branch.
+        let p_index = p.states.len() as StateId;
+        let b_index = p_index + 1;
+        p.states.push(State {
+            effect: ib(c, IntBinOp::Or, IntWidth::I64, src, Operand::Imm(1)),
+            control: Control::Next(b_index),
+        });
+        p.states.push(State {
+            effect: NanoOp::Nop,
+            control: Control::Branch {
+                cond: Operand::Slot(c),
+                nz: target,
+                z: junk_index,
+            },
+        });
+
+        p.states[pick].control = Control::Next(p_index);
     }
 }
 
