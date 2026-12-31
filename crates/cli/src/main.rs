@@ -48,6 +48,7 @@ fn main() {
             bench(iters);
         }
         Some("analyze") => analyze_check(),
+        Some("crack") => crack_check(),
         Some("seal") => {
             let path = args.get(2).cloned();
             let key = args.get(3).and_then(|s| parse_u64(s));
@@ -226,6 +227,41 @@ fn bench(iters: u32) {
         "  client startup overhead   : {:.3} ms  (budget ~3 s: {})",
         client_budget * 1e3,
         if client_budget < 3.0 { "OK" } else { "OVER" }
+    );
+}
+
+/// Red-team: automatically crack the obfuscated keycheck end to end, recover an
+/// accepting serial, and verify it by running the artifact.
+fn crack_check() {
+    use std::time::Instant;
+    use unlang_vmgen::crack_entry;
+
+    let (module, _) = build_check();
+    let artifact = lower_module(&module, GenOptions::production(0xA5A5));
+
+    let t0 = Instant::now();
+    let r = crack_entry(&artifact);
+    let elapsed = t0.elapsed();
+
+    println!("MBA-aware crack of the obfuscated keycheck:\n");
+    println!("  recovered predicate : {}", r.predicate);
+    println!("  opaque branches assumed one-sided : {}", r.assumed_branches);
+    if r.bailed {
+        println!("  (bailed on an unsupported op; result is best-effort)");
+    }
+    match r.recovered_input {
+        Some(x) => {
+            let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(x, IntWidth::I64)]);
+            let ok = matches!(obs.ret, Some(Value::Bool(true)));
+            println!("  recovered serial    : {x}  (as i64: {})", x as i64);
+            println!("  verified via VM     : {}", if ok { "ACCEPTED" } else { "WRONG" });
+        }
+        None => println!("  could not invert the predicate automatically"),
+    }
+    println!("\n  time to crack: {:.3} ms", elapsed.as_secs_f64() * 1e3);
+    println!(
+        "  => the structural obfuscation is cost-raising only; real secrecy\n     \
+         must come from key custody (see `seal`/`runsealed`)."
     );
 }
 

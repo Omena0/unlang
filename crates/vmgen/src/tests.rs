@@ -397,3 +397,44 @@ fn obfuscation_grows_both_folder_work_and_input_skeleton() {
         plain.essential_states
     );
 }
+
+// ---- MBA-aware crack ------------------------------------------------------
+
+fn build_keycheck() -> (Module, FuncRef) {
+    use unlang_ir::builder::shorthand::{BOOL, I64 as TI64};
+    let mut m = ModuleBuilder::new("keycheck");
+    let mut f = m.begin_func("check", &[TI64], BOOL, SecurityLevel::Max);
+    let x = f.params()[0];
+    let k = f.iconst(0x9E37_79B1, IntWidth::I64);
+    let a = f.int_bin(IntBinOp::Xor, x, k);
+    let add = f.iconst(1337, IntWidth::I64);
+    let b = f.int_bin(IntBinOp::Add, a, add);
+    let t = f.iconst(1_083_886_743, IntWidth::I64);
+    let r = f.icmp(CmpOp::Eq, b, t);
+    f.ret(Some(r));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+#[test]
+fn mba_crack_recovers_the_secret_across_seeds() {
+    // The purpose-built deobfuscator must reverse the full stack regardless of
+    // per-build diversity: for every seed it recovers an input the obfuscated
+    // artifact itself accepts. (Honest evidence the structural obfuscation is
+    // cost-raising only; secrecy needs the seal/key-custody layer.)
+    let (m, r) = build_keycheck();
+    for seed in [1u64, 7, 0xA5A5, 42, 123_456] {
+        let a = gen_obf(&m, seed);
+        let res = crate::crack_entry(&a);
+        assert!(!res.bailed, "cracker bailed (seed {seed})");
+        let x = res.recovered_input.unwrap_or_else(|| panic!("no input recovered (seed {seed})"));
+        let obs = vm::observe(&a, ProgramId(r.0), &[i64v(x as i64)]);
+        assert_eq!(
+            obs.ret,
+            Some(Value::Bool(true)),
+            "recovered serial {x} not accepted (seed {seed}); predicate was {}",
+            res.predicate
+        );
+    }
+}
