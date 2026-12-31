@@ -22,10 +22,106 @@ use unlang_vm::artifact::{Control, NanoOp, Operand, Program, SlotId, State, Stat
 
 /// Apply all v1 diversity passes to a program in place.
 pub fn obfuscate_program(p: &mut Program, rng: &mut SplitMix64) {
+    // Encode constants first, before the literal immediates can be read, then
+    // add noise and renumber.
+    encode_constants(p, rng);
     let distractors = (p.states.len() as u32 / 2).max(1);
     insert_distractors(p, rng, distractors);
     scramble_slots(p, rng);
     permute_states(p, rng);
+}
+
+// ---- constant encoding ----------------------------------------------------
+//
+// A `Move { dst, Imm(k) }` publishes the secret `k` in cleartext. Replace it
+// with `dst = (r1 ^ r2) + r3` where r1, r3 are random and r2 = (k - r3) ^ r1,
+// so the literal `k` never appears; r1/r2/r3 look like ordinary constants. This
+// defeats constant scanning and forces an analyst to evaluate the data flow.
+// (A constant-folding analyst still recovers k — true secrecy needs the
+// key-custody/crypto layer; this is the obfuscation-layer step.)
+
+fn encode_constants(p: &mut Program, rng: &mut SplitMix64) {
+    let imm_states: Vec<usize> = p
+        .states
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match &s.effect {
+            NanoOp::Move {
+                src: Operand::Imm(_),
+                ..
+            } => Some(i),
+            _ => None,
+        })
+        .collect();
+
+    for i in imm_states {
+        let (dst, k, target) = match (&p.states[i].effect, &p.states[i].control) {
+            (NanoOp::Move { dst, src: Operand::Imm(k) }, Control::Next(t)) => (*dst, *k, *t),
+            // Move with a non-Next control is not produced by lowering; skip.
+            _ => continue,
+        };
+
+        let r1 = rng.next_u64();
+        let r3 = rng.next_u64();
+        let r2 = k.wrapping_sub(r3) ^ r1; // (r1 ^ r2) + r3 == k
+
+        let s1 = alloc_slot(p);
+        let s2 = alloc_slot(p);
+        let s3 = alloc_slot(p);
+
+        // Reuse state i as the first step; append the rest, chaining to target.
+        let x1 = p.states.len() as StateId; // Move s2 = r2
+        let x2 = x1 + 1; // s1 = s1 ^ s2
+        let x3 = x1 + 2; // Move s3 = r3
+        let x4 = x1 + 3; // dst = s1 + s3
+
+        p.states[i].effect = NanoOp::Move {
+            dst: s1,
+            src: Operand::Imm(r1),
+        };
+        p.states[i].control = Control::Next(x1);
+
+        p.states.push(State {
+            effect: NanoOp::Move {
+                dst: s2,
+                src: Operand::Imm(r2),
+            },
+            control: Control::Next(x2),
+        });
+        p.states.push(State {
+            effect: NanoOp::IntBin {
+                dst: s1,
+                op: IntBinOp::Xor,
+                width: IntWidth::I64,
+                a: Operand::Slot(s1),
+                b: Operand::Slot(s2),
+            },
+            control: Control::Next(x3),
+        });
+        p.states.push(State {
+            effect: NanoOp::Move {
+                dst: s3,
+                src: Operand::Imm(r3),
+            },
+            control: Control::Next(x4),
+        });
+        p.states.push(State {
+            effect: NanoOp::IntBin {
+                dst,
+                op: IntBinOp::Add,
+                width: IntWidth::I64,
+                a: Operand::Slot(s1),
+                b: Operand::Slot(s3),
+            },
+            control: Control::Next(target),
+        });
+    }
+}
+
+fn alloc_slot(p: &mut Program) -> SlotId {
+    let s = p.n_slots;
+    p.n_slots += 1;
+    s
 }
 
 // ---- distractor injection -------------------------------------------------
