@@ -353,3 +353,47 @@ fn serialized_artifacts_round_trip_byte_stable_and_behaviourally() {
         }
     }
 }
+
+// ---- red-team analysis ----------------------------------------------------
+
+#[test]
+fn fold_attack_sees_input_dependent_skeleton() {
+    // On both plain and obfuscated builds, the folding attack must find a
+    // non-empty input-dependent skeleton (the check genuinely uses its arg),
+    // and every reachable state is classified as exactly one of const/essential.
+    let (m, _) = build_amix();
+    for a in [gen(&m), gen_obf(&m, 7)] {
+        let r = crate::fold_entry(&a);
+        assert!(r.essential_states > 0, "no input-dependent states found");
+        assert_eq!(
+            r.constant_states + r.essential_states,
+            r.reachable_states,
+            "classification must partition reachable states"
+        );
+        assert!(r.reachable_states <= r.total_states);
+    }
+}
+
+#[test]
+fn obfuscation_grows_both_folder_work_and_input_skeleton() {
+    // Obfuscation must add real work under the folding attack, not just states
+    // a folder deletes: both the total reachable count and the input-dependent
+    // ("essential") skeleton that survives folding must grow. The latter is the
+    // payoff of MBA expansion + live-value entanglement — they attach input
+    // taint where the plain program had none.
+    let (m, _) = build_amix();
+    let plain = crate::fold_entry(&gen(&m));
+    let obf = crate::fold_entry(&gen_obf(&m, 7));
+    assert!(
+        obf.reachable_states > plain.reachable_states,
+        "obfuscation added no reachable states ({} !> {})",
+        obf.reachable_states,
+        plain.reachable_states
+    );
+    assert!(
+        obf.essential_states > plain.essential_states,
+        "obfuscation did not grow the input-dependent skeleton ({} !> {})",
+        obf.essential_states,
+        plain.essential_states
+    );
+}

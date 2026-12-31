@@ -47,10 +47,11 @@ fn main() {
             let iters: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
             bench(iters);
         }
+        Some("analyze") => analyze_check(),
         Some(other) => {
             eprintln!(
                 "unknown subcommand {other:?}; try `demo`, `vm`, `dump`, `check <n>`, \
-                 `emit <file> [seed]`, `runfile <file> <n>` or `bench [iters]`"
+                 `emit <file> [seed]`, `runfile <file> <n>`, `bench [iters]` or `analyze`"
             );
             std::process::exit(2);
         }
@@ -201,6 +202,41 @@ fn bench(iters: u32) {
         "  client startup overhead   : {:.3} ms  (budget ~3 s: {})",
         client_budget * 1e3,
         if client_budget < 3.0 { "OK" } else { "OVER" }
+    );
+}
+
+/// Red-team: run the cheap folding attack on plain vs. production keycheck and
+/// report how much of each a constant-folder collapses.
+fn analyze_check() {
+    use unlang_vmgen::fold_entry;
+    let (module, _) = build_check();
+
+    let plain = lower_module(&module, GenOptions::default());
+    let prod = lower_module(&module, GenOptions::production(0xA5A5));
+
+    let pr = fold_entry(&plain);
+    let dr = fold_entry(&prod);
+
+    println!("folding attack on the keycheck (attacker's cheapest automated pass):\n");
+    let row = |label: &str, r: &unlang_vmgen::FoldReport| {
+        println!(
+            "  {label:<18} states {:>4}  reachable {:>4}  essential {:>4}  const-noise {:>4} ({:.0}%)  live-branches {}",
+            r.total_states,
+            r.reachable_states,
+            r.essential_states,
+            r.constant_states,
+            r.noise_fraction() * 100.0,
+            r.live_branches,
+        );
+    };
+    row("plain lowering", &pr);
+    row("production build", &dr);
+    println!(
+        "\n  essential states carry the input; const-noise is removed by folding.\n  \
+         entangled opaque-zero / input-tainted branches survive as essential —\n  \
+         that is the cost a naive folder cannot shed. Recovering the secret still\n  \
+         requires MBA simplification of the essential skeleton (or brute force of\n  \
+         the small input space)."
     );
 }
 
