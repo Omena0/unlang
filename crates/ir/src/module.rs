@@ -39,7 +39,7 @@ impl Module {
 
 /// Declaration of a host call: its name and signature. The ordered external
 /// effect is implied; `ty.ret` may be `Void` for pure-effect calls.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HostCallDecl {
     pub name: String,
     pub ty: FuncType,

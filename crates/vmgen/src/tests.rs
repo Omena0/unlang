@@ -1,0 +1,242 @@
+//! Differential tests: every generated artifact must match the oracle.
+
+use crate::{lower_module, verify_cases, verify_random, GenOptions};
+use unlang_ir::builder::shorthand::{I32, I64, VOID};
+use unlang_ir::builder::ModuleBuilder;
+use unlang_ir::{CmpOp, FuncRef, FuncType, IntBinOp, IntWidth, Module, SecurityLevel, UnaryOp};
+use unlang_vm::{self as vm, ProgramId};
+use unlang_rtcore::Value;
+
+fn i64v(v: i64) -> Value {
+    Value::Int(v as u64, IntWidth::I64)
+}
+fn i32v(v: i32) -> Value {
+    Value::Int((v as u32) as u64, IntWidth::I32)
+}
+
+fn gen(module: &Module) -> vm::Artifact {
+    lower_module(module, GenOptions::default())
+}
+
+fn assert_verified(report: crate::VerifyReport) {
+    assert!(
+        report.ok(),
+        "verification failed after {} cases: {:#?}",
+        report.cases_run,
+        report.mismatches
+    );
+    assert!(report.cases_run > 0);
+}
+
+// ---- sample programs ------------------------------------------------------
+
+fn build_add() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("add");
+    let mut f = m.begin_func("add", &[I64, I64], I64, SecurityLevel::Normal);
+    let p = f.params();
+    let s = f.int_bin(IntBinOp::Add, p[0], p[1]);
+    f.ret(Some(s));
+    let r = m.finish_func(f);
+    m.set_entry(r);
+    (m.finish(), r)
+}
+
+fn build_sum() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("sum");
+    let mut f = m.begin_func("sum", &[I64], I64, SecurityLevel::Normal);
+    let n = f.params()[0];
+    let header = f.new_block();
+    let body = f.new_block();
+    let exit = f.new_block();
+    let zero = f.iconst(0, IntWidth::I64);
+    let one = f.iconst(1, IntWidth::I64);
+    f.br(header, vec![zero, one]);
+    let acc = f.add_block_param(header, I64);
+    let i = f.add_block_param(header, I64);
+    f.switch_to(header);
+    let cond = f.icmp(CmpOp::Le { signed: true }, i, n);
+    f.cond_br(cond, body, vec![acc, i], exit, vec![acc]);
+    let bacc = f.add_block_param(body, I64);
+    let bi = f.add_block_param(body, I64);
+    f.switch_to(body);
+    let nacc = f.int_bin(IntBinOp::Add, bacc, bi);
+    let one2 = f.iconst(1, IntWidth::I64);
+    let ni = f.int_bin(IntBinOp::Add, bi, one2);
+    f.br(header, vec![nacc, ni]);
+    let eacc = f.add_block_param(exit, I64);
+    f.switch_to(exit);
+    f.ret(Some(eacc));
+    let r = m.finish_func(f);
+    m.set_entry(r);
+    (m.finish(), r)
+}
+
+fn build_factorial() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("fac");
+    let fac = m.declare_func();
+    let mut f = m.begin_func("fac", &[I64], I64, SecurityLevel::Normal);
+    let n = f.params()[0];
+    let base = f.new_block();
+    let rec = f.new_block();
+    let one = f.iconst(1, IntWidth::I64);
+    let is_base = f.icmp(CmpOp::Le { signed: true }, n, one);
+    f.cond_br(is_base, base, vec![], rec, vec![]);
+    f.switch_to(base);
+    let one_b = f.iconst(1, IntWidth::I64);
+    f.ret(Some(one_b));
+    f.switch_to(rec);
+    let one_r = f.iconst(1, IntWidth::I64);
+    let nm1 = f.int_bin(IntBinOp::Sub, n, one_r);
+    let sub = f.call(fac, I64, vec![nm1]).unwrap();
+    let prod = f.int_bin(IntBinOp::Mul, n, sub);
+    f.ret(Some(prod));
+    let r = m.finish_func(f);
+    m.set_entry(r);
+    (m.finish(), r)
+}
+
+fn build_abs() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("abs");
+    let mut f = m.begin_func("abs", &[I64], I64, SecurityLevel::Normal);
+    let x = f.params()[0];
+    let zero = f.iconst(0, IntWidth::I64);
+    let isneg = f.icmp(CmpOp::Lt { signed: true }, x, zero);
+    let neg = f.unary(UnaryOp::INeg, x);
+    let r = f.select(isneg, neg, x);
+    f.ret(Some(r));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+/// i32 arithmetic exercising signed div/rem, xor, mul (overflow wrap),
+/// unsigned compare and select — all at 32-bit width.
+fn build_amix() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("amix");
+    let mut f = m.begin_func("amix", &[I32, I32], I32, SecurityLevel::Normal);
+    let p = f.params();
+    let (a, b) = (p[0], p[1]);
+    let q = f.int_bin(IntBinOp::SDiv, a, b);
+    let r = f.int_bin(IntBinOp::SRem, a, b);
+    let s = f.int_bin(IntBinOp::Add, q, r);
+    let t = f.int_bin(IntBinOp::Xor, s, a);
+    let u = f.int_bin(IntBinOp::Mul, t, b);
+    let c1 = f.icmp(CmpOp::Lt { signed: false }, a, b);
+    let pick = f.select(c1, u, s);
+    f.ret(Some(pick));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+fn build_mem() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("mem");
+    let mut f = m.begin_func("store_load", &[], I64, SecurityLevel::Normal);
+    let slot = f.alloca(I64);
+    let v = f.iconst(42, IntWidth::I64);
+    f.store(slot, v);
+    let loaded = f.load(slot, I64);
+    f.ret(Some(loaded));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+fn build_io() -> (Module, FuncRef) {
+    let mut m = ModuleBuilder::new("io");
+    let print = m.host_call(
+        "print_i64",
+        FuncType {
+            params: vec![I64],
+            ret: VOID,
+        },
+    );
+    let mut f = m.begin_func("main", &[], I64, SecurityLevel::Normal);
+    let a = f.iconst(11, IntWidth::I64);
+    f.host_call(print, VOID, vec![a]);
+    let b = f.iconst(22, IntWidth::I64);
+    f.host_call(print, VOID, vec![b]);
+    let z = f.iconst(0, IntWidth::I64);
+    f.ret(Some(z));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+// ---- tests ----------------------------------------------------------------
+
+#[test]
+fn verify_add() {
+    let (m, r) = build_add();
+    let a = gen(&m);
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[i64v(20), i64v(22)]).ret, Some(i64v(42)));
+    assert_verified(verify_random(&m, &a, r, 300, 1));
+}
+
+#[test]
+fn verify_abs() {
+    let (m, r) = build_abs();
+    let a = gen(&m);
+    assert_verified(verify_random(&m, &a, r, 300, 2));
+}
+
+#[test]
+fn verify_amix() {
+    let (m, r) = build_amix();
+    let a = gen(&m);
+    assert_verified(verify_random(&m, &a, r, 500, 3));
+}
+
+#[test]
+fn verify_sum_loop() {
+    let (m, r) = build_sum();
+    let a = gen(&m);
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[i64v(100)]).ret, Some(i64v(5050)));
+    let cases: Vec<Vec<Value>> = [0i64, 1, 2, 3, 10, 50, 100, 1000, -5]
+        .iter()
+        .map(|&n| vec![i64v(n)])
+        .collect();
+    assert_verified(verify_cases(&m, &a, r, &cases));
+}
+
+#[test]
+fn verify_factorial() {
+    let (m, r) = build_factorial();
+    let a = gen(&m);
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[i64v(10)]).ret, Some(i64v(3628800)));
+    let cases: Vec<Vec<Value>> =
+        [0i64, 1, 2, 5, 10, 12, 20].iter().map(|&n| vec![i64v(n)]).collect();
+    assert_verified(verify_cases(&m, &a, r, &cases));
+}
+
+#[test]
+fn verify_mem() {
+    let (m, r) = build_mem();
+    let a = gen(&m);
+    assert_eq!(vm::observe(&a, ProgramId(r.0), &[]).ret, Some(i64v(42)));
+    assert_verified(verify_cases(&m, &a, r, &[vec![]]));
+}
+
+#[test]
+fn verify_io() {
+    let (m, r) = build_io();
+    let a = gen(&m);
+    let obs = vm::observe(&a, ProgramId(r.0), &[]);
+    assert_eq!(obs.output, b"11\n22\n");
+    assert_eq!(obs.trace.len(), 2);
+    assert_verified(verify_cases(&m, &a, r, &[vec![]]));
+}
+
+#[test]
+fn amix_i32_edges() {
+    // Explicit nasty cases: div-by-zero (defined as 0), INT_MIN / -1 wrap.
+    let (m, r) = build_amix();
+    let a = gen(&m);
+    let cases = vec![
+        vec![i32v(i32::MIN), i32v(-1)],
+        vec![i32v(10), i32v(0)],
+        vec![i32v(-7), i32v(3)],
+        vec![i32v(i32::MAX), i32v(2)],
+    ];
+    assert_verified(verify_cases(&m, &a, r, &cases));
+}

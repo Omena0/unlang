@@ -1,0 +1,11 @@
+[package]
+name = "unlang-vm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The fixed nano-op meta-interpreter and generated-artifact model for unlang."
+
+[dependencies]
+unlang-ir.workspace = true
+unlang-rtcore.workspace = true

@@ -7,22 +7,24 @@
 
 use unlang_ir::builder::shorthand::{I64, VOID};
 use unlang_ir::builder::ModuleBuilder;
-use unlang_ir::{CmpOp, FuncType, IntBinOp, IntWidth, SecurityLevel};
+use unlang_ir::{CmpOp, FuncRef, FuncType, IntBinOp, IntWidth, Module, SecurityLevel};
 use unlang_reference::{run_func, Value};
+use unlang_vmgen::{lower_module, verify_cases, GenOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("demo") | None => demo(),
+        Some("vm") => vm_demo(),
         Some(other) => {
-            eprintln!("unknown subcommand {other:?}; try `demo`");
+            eprintln!("unknown subcommand {other:?}; try `demo` or `vm`");
             std::process::exit(2);
         }
     }
 }
 
-/// Build `fn main() { print_i64(sum(1..=n)); }`-style demo and run it.
-fn demo() {
+/// Build `fn main() { print_i64(sum(1..=n)); }`-style demo module.
+fn build_demo() -> (Module, FuncRef) {
     let mut m = ModuleBuilder::new("demo");
     let print = m.host_call(
         "print_i64",
@@ -58,11 +60,46 @@ fn demo() {
     f.ret(Some(eacc));
     let r = m.finish_func(f);
     m.set_entry(r);
-    let module = m.finish();
+    (m.finish(), r)
+}
 
+/// Run the demo through the reference oracle.
+fn demo() {
+    let (module, r) = build_demo();
     println!("{module:?}");
-    println!("--- running with n = 100 ---");
+    println!("--- oracle run with n = 100 ---");
     let obs = run_func(&module, r, &[Value::Int(100, IntWidth::I64)]);
     print!("{}", obs.output_string());
     println!("ret = {:?}, trap = {:?}", obs.ret, obs.trap);
+}
+
+/// Lower the demo into a flattened VM artifact, verify it against the oracle,
+/// and run it through the meta-interpreter.
+fn vm_demo() {
+    let (module, r) = build_demo();
+    let artifact = lower_module(&module, GenOptions::default());
+
+    println!(
+        "generated artifact: {} program(s), {} states total (seed {}, debug {})",
+        artifact.meta.program_count,
+        artifact.meta.total_states,
+        artifact.meta.seed,
+        artifact.meta.debug,
+    );
+
+    let cases: Vec<Vec<Value>> = [1i64, 10, 100, 1000]
+        .iter()
+        .map(|&n| vec![Value::Int(n as u64, IntWidth::I64)])
+        .collect();
+    let report = verify_cases(&module, &artifact, r, &cases);
+    println!(
+        "verified against oracle: {} / {} cases ok",
+        report.cases_run - report.mismatches.len(),
+        report.cases_run,
+    );
+
+    println!("--- VM run with n = 100 ---");
+    let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(100, IntWidth::I64)]);
+    print!("{}", String::from_utf8_lossy(&obs.output));
+    println!("ret = {:?}, fault = {:?}", obs.ret, obs.fault);
 }

@@ -5,7 +5,7 @@
 //! externally observable behaviour must match, and raw VM memory layout is not
 //! externally observable. Offset 0 is reserved as null.
 
-use crate::value::Value;
+use crate::value::{Scalar, Value};
 use unlang_ir::{FloatWidth, IntWidth, Type};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +100,24 @@ impl Memory {
         };
         let buf = bits.to_le_bytes();
         self.write_bytes(addr, &buf[..len as usize])
+    }
+
+    /// Load a scalar by [`Scalar`] kind (the VM's accessor).
+    pub fn load_scalar(&self, addr: u64, s: Scalar) -> Result<Value, MemError> {
+        let bytes = self.slice(addr, s.byte_len())?;
+        Ok(match s {
+            Scalar::Bool => Value::Bool(bytes[0] != 0),
+            Scalar::Int(w) => Value::Int(le_to_u64(bytes), w),
+            Scalar::Float(w) => Value::Float(le_to_u64(bytes), w),
+            Scalar::Ptr => Value::Ptr(le_to_u64(bytes)),
+        })
+    }
+
+    /// Store raw `bits` as a scalar of kind `s` (the VM's accessor).
+    pub fn store_scalar(&mut self, addr: u64, bits: u64, s: Scalar) -> Result<(), MemError> {
+        let len = s.byte_len() as usize;
+        let buf = bits.to_le_bytes();
+        self.write_bytes(addr, &buf[..len])
     }
 
     pub fn len(&self) -> usize {

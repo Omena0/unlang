@@ -10,7 +10,53 @@
 //! arithmetic) because this interpreter is the oracle: the generated VM must
 //! reproduce these results exactly, including the edge cases.
 
-use unlang_ir::{CmpOp, FloatBinOp, FloatWidth, IntBinOp, IntWidth};
+use unlang_ir::{CmpOp, FloatBinOp, FloatWidth, IntBinOp, IntWidth, Type};
+
+/// The kind of a scalar runtime value: everything needed to (de)serialise a
+/// raw `u64` slot/memory word into a typed [`Value`], without carrying the full
+/// (boxed) IR [`Type`]. The VM stores values as raw bits and uses `Scalar` to
+/// reconstruct typed values at the boundaries that need them (host calls,
+/// returns, memory access).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scalar {
+    Bool,
+    Int(IntWidth),
+    Float(FloatWidth),
+    Ptr,
+}
+
+impl Scalar {
+    /// The scalar kind of a type, or `None` for void/aggregate types.
+    pub fn from_type(t: &Type) -> Option<Scalar> {
+        match t {
+            Type::Bool => Some(Scalar::Bool),
+            Type::Int(w) => Some(Scalar::Int(*w)),
+            Type::Float(w) => Some(Scalar::Float(*w)),
+            Type::Ptr(_) | Type::Func(_) => Some(Scalar::Ptr),
+            Type::Void | Type::Array(..) | Type::Struct(..) => None,
+        }
+    }
+
+    /// Bytes occupied in the reference memory layout.
+    pub fn byte_len(self) -> u64 {
+        match self {
+            Scalar::Bool => 1,
+            Scalar::Int(w) => w.bytes() as u64,
+            Scalar::Float(w) => w.bytes() as u64,
+            Scalar::Ptr => 8,
+        }
+    }
+
+    /// Reconstruct a typed value from raw bits.
+    pub fn value_from_bits(self, bits: u64) -> Value {
+        match self {
+            Scalar::Bool => Value::Bool(bits & 1 != 0),
+            Scalar::Int(w) => Value::Int(bits & w.mask(), w),
+            Scalar::Float(w) => Value::Float(bits, w),
+            Scalar::Ptr => Value::Ptr(bits),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Value {
@@ -58,6 +104,26 @@ impl Value {
         match self {
             Value::Ptr(a) => a,
             other => other.bits(),
+        }
+    }
+
+    /// The scalar kind a value should be stored as.
+    pub fn scalar(self) -> Scalar {
+        match self {
+            Value::Bool(_) => Scalar::Bool,
+            Value::Int(_, w) => Scalar::Int(w),
+            Value::Float(_, w) => Scalar::Float(w),
+            Value::Ptr(_) => Scalar::Ptr,
+        }
+    }
+
+    /// The scalar type a value should be stored as (reference memory model).
+    pub fn runtime_type(self) -> Type {
+        match self {
+            Value::Bool(_) => Type::Bool,
+            Value::Int(_, w) => Type::Int(w),
+            Value::Float(_, w) => Type::Float(w),
+            Value::Ptr(_) => Type::ptr(Type::Int(IntWidth::I8)),
         }
     }
 }

@@ -8,3 +8,4 @@ description = "Reference interpreter for unlang IR: the correctness oracle."
 
 [dependencies]
 unlang-ir.workspace = true
+unlang-rtcore.workspace = true

@@ -2,7 +2,10 @@
 resolver = "2"
 members = [
     "crates/ir",
+    "crates/rtcore",
     "crates/reference",
+    "crates/vm",
+    "crates/vmgen",
     "crates/cli",
 ]
 
@@ -13,7 +16,10 @@ license = "MIT"
 
 [workspace.dependencies]
 unlang-ir = { path = "crates/ir" }
+unlang-rtcore = { path = "crates/rtcore" }
 unlang-reference = { path = "crates/reference" }
+unlang-vm = { path = "crates/vm" }
+unlang-vmgen = { path = "crates/vmgen" }
 
 [profile.release]
 opt-level = 3

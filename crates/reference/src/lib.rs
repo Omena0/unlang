@@ -4,15 +4,10 @@
 //! (return value, ordered host-effect trace + output). The VM generator proves
 //! its generated programs correct by matching an [`Observation`] produced here.
 
-mod host;
 mod interp;
-mod memory;
-mod value;
 
-pub use host::{BuiltinHost, Host, HostEvent};
 pub use interp::{Interpreter, Trap};
-pub use memory::{MemError, Memory};
-pub use value::Value;
+pub use unlang_rtcore::{BuiltinHost, Host, HostEvent, MemError, Memory, Scalar, Value};
 
 use unlang_ir::{FuncRef, Module};
 

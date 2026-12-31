@@ -1,0 +1,13 @@
+[package]
+name = "unlang-vmgen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Generates flattened VM artifacts from unlang IR and verifies them against the oracle."
+
+[dependencies]
+unlang-ir.workspace = true
+unlang-rtcore.workspace = true
+unlang-vm.workspace = true
+unlang-reference.workspace = true

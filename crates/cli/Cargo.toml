@@ -13,3 +13,5 @@ path = "src/main.rs"
 [dependencies]
 unlang-ir.workspace = true
 unlang-reference.workspace = true
+unlang-vm.workspace = true
+unlang-vmgen.workspace = true

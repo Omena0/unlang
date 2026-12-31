@@ -3,11 +3,9 @@
 //! This is the oracle: its result for a given program and inputs *defines*
 //! correct behaviour. It is written for clarity and determinism, not speed.
 
-use crate::host::Host;
-use crate::memory::{MemError, Memory};
-use crate::value::{self, Value};
+use unlang_rtcore::{self as value, Host, MemError, Memory, Value};
 use unlang_ir::{
-    BlockId, Const, FuncRef, Function, IntWidth, Module, Op, Terminator, Type, UnaryOp, ValueId,
+    BlockId, Const, FuncRef, Function, IntWidth, Module, Op, Terminator, UnaryOp, ValueId,
 };
 
 /// A runtime fault. These are deterministic and part of the observable
@@ -303,17 +301,5 @@ fn float_operand(v: Value) -> Result<(u64, unlang_ir::FloatWidth), Trap> {
     match v {
         Value::Float(b, w) => Ok((b, w)),
         _ => Err(Trap::TypeError("expected float operand")),
-    }
-}
-
-impl Value {
-    /// The scalar type a value should be stored as.
-    pub fn runtime_type(self) -> Type {
-        match self {
-            Value::Bool(_) => Type::Bool,
-            Value::Int(_, w) => Type::Int(w),
-            Value::Float(_, w) => Type::Float(w),
-            Value::Ptr(_) => Type::ptr(Type::Int(IntWidth::I8)),
-        }
     }
 }

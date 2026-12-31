@@ -1,0 +1,10 @@
+[package]
+name = "unlang-rtcore"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared runtime primitives (values, memory, host boundary) for the unlang oracle and VM."
+
+[dependencies]
+unlang-ir.workspace = true
