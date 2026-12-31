@@ -16,7 +16,7 @@
 //! Later passes (constant-splitting, composite-instruction synthesis, memory
 //! representation scrambling, VM1/VM2 split) attach here the same way.
 
-use unlang_ir::{IntBinOp, IntWidth};
+use unlang_ir::{CmpOp, IntBinOp, IntWidth};
 use unlang_vm::artifact::UnaryKind;
 use unlang_rtcore::rng::SplitMix64;
 use unlang_vm::artifact::{Control, NanoOp, Operand, Program, SlotId, State, StateId};
@@ -24,9 +24,11 @@ use unlang_vm::artifact::{Control, NanoOp, Operand, Program, SlotId, State, Stat
 /// Apply all v1 diversity passes to a program in place.
 pub fn obfuscate_program(p: &mut Program, rng: &mut SplitMix64) {
     // Encode constants first, before the literal immediates can be read;
+    // then turn equality gates into branchless arithmetic;
     // then dissolve the clean logical ops into mixed boolean-arithmetic;
     // then add noise and renumber.
     encode_constants(p, rng);
+    dissolve_comparisons(p, rng);
     substitute_ops(p, rng);
     let distractors = (p.states.len() as u32 / 2).max(1);
     insert_distractors(p, rng, distractors);
@@ -125,6 +127,68 @@ fn alloc_slot(p: &mut Program) -> SlotId {
     let s = p.n_slots;
     p.n_slots += 1;
     s
+}
+
+// ---- comparison dissolution -----------------------------------------------
+//
+// A lone `ICmp { op: Eq, .. }` is the accept gate of a check: an analyst
+// anchors on it and back-slices both operands. Replace equality/inequality
+// with the branchless "is-(non)zero" identity, in width-W arithmetic:
+//
+//   d  = a - b
+//   u  = d | (-d)         // MSB(u) == 1  iff  d != 0
+//   nz = u >>u (W-1)      // 0/1: a != b
+//   a == b  ->  nz ^ 1
+//   a != b  ->  nz
+//
+// The Eq/Ne opcode is gone; the generated Sub/Or/Xor are themselves dissolved
+// by the later MBA pass, so no clean equality survives. Ordering comparisons
+// (Lt/Le/Gt/Ge) are left intact for now.
+
+fn dissolve_comparisons(p: &mut Program, _rng: &mut SplitMix64) {
+    let original = p.states.len();
+    for i in 0..original {
+        let (dst, op, w, a, b, target) = match (&p.states[i].effect, &p.states[i].control) {
+            (
+                NanoOp::ICmp {
+                    dst,
+                    op: op @ (CmpOp::Eq | CmpOp::Ne),
+                    width,
+                    a,
+                    b,
+                },
+                Control::Next(t),
+            ) => (*dst, *op, *width, a.clone(), b.clone(), *t),
+            _ => continue,
+        };
+
+        let shift = Operand::Imm((w.bits() - 1) as u64);
+        let t_d = alloc_slot(p); // a - b
+        let t_n = alloc_slot(p); // -(a - b)
+        let t_u = alloc_slot(p); // d | -d
+        let t_nz = alloc_slot(p); // 0/1: a != b
+
+        let mut chain = vec![
+            ib(t_d, IntBinOp::Sub, w, a, b),
+            NanoOp::Unary {
+                dst: t_n,
+                kind: UnaryKind::INeg(w),
+                a: Operand::Slot(t_d),
+            },
+            ib(t_u, IntBinOp::Or, w, Operand::Slot(t_d), Operand::Slot(t_n)),
+            ib(t_nz, IntBinOp::LShr, w, Operand::Slot(t_u), shift),
+        ];
+        chain.push(match op {
+            CmpOp::Eq => ib(dst, IntBinOp::Xor, w, Operand::Slot(t_nz), Operand::Imm(1)),
+            // Ne: result is nz itself.
+            _ => NanoOp::Move {
+                dst,
+                src: Operand::Slot(t_nz),
+            },
+        });
+
+        splice_chain(p, i, target, chain);
+    }
 }
 
 // ---- mixed boolean-arithmetic (MBA) substitution --------------------------
