@@ -17,14 +17,17 @@
 //! representation scrambling, VM1/VM2 split) attach here the same way.
 
 use unlang_ir::{IntBinOp, IntWidth};
+use unlang_vm::artifact::UnaryKind;
 use unlang_rtcore::rng::SplitMix64;
 use unlang_vm::artifact::{Control, NanoOp, Operand, Program, SlotId, State, StateId};
 
 /// Apply all v1 diversity passes to a program in place.
 pub fn obfuscate_program(p: &mut Program, rng: &mut SplitMix64) {
-    // Encode constants first, before the literal immediates can be read, then
-    // add noise and renumber.
+    // Encode constants first, before the literal immediates can be read;
+    // then dissolve the clean logical ops into mixed boolean-arithmetic;
+    // then add noise and renumber.
     encode_constants(p, rng);
+    substitute_ops(p, rng);
     let distractors = (p.states.len() as u32 / 2).max(1);
     insert_distractors(p, rng, distractors);
     scramble_slots(p, rng);
@@ -122,6 +125,150 @@ fn alloc_slot(p: &mut Program) -> SlotId {
     let s = p.n_slots;
     p.n_slots += 1;
     s
+}
+
+// ---- mixed boolean-arithmetic (MBA) substitution --------------------------
+//
+// A self-documenting `IntBin { op: Xor, .. }` tells an analyst exactly what the
+// program computes. Replace each boolean/additive op with an equivalent chain
+// of *other* ops, using identities that hold in width-W two's-complement
+// modular arithmetic (which is exactly what `int_bin` implements):
+//
+//   a ^ b = (a | b) - (a & b)
+//   a | b = (a ^ b) + (a & b)
+//   a & b = (a | b) - (a ^ b)
+//   a + b = (a ^ b) + ((a & b) << 1)
+//   a - b = (a ^ b) - ((~a & b) << 1)
+//
+// The clean logical operation disappears into an arithmetic tangle; each term
+// now flows through fresh derived slots, so a static slice has to chase the
+// identity rather than read the opcode. (This raises analysis cost but does not
+// provide secrecy: an analyst who recognises the identities, or a simplifier
+// with an MBA solver, recovers the original op. That is the obfuscation layer's
+// job; secrecy is the key-custody/crypto layer's.)
+
+fn substitute_ops(p: &mut Program, _rng: &mut SplitMix64) {
+    // Snapshot the current states; expansions are appended beyond this range,
+    // so emitted ops are never themselves re-expanded (single level).
+    let original = p.states.len();
+    for i in 0..original {
+        let (dst, op, w, a, b, target) = match (&p.states[i].effect, &p.states[i].control) {
+            (
+                NanoOp::IntBin {
+                    dst,
+                    op,
+                    width,
+                    a: Operand::Slot(a),
+                    b: Operand::Slot(b),
+                },
+                Control::Next(t),
+            ) => (*dst, *op, *width, *a, *b, *t),
+            _ => continue,
+        };
+
+        let a = Operand::Slot(a);
+        let b = Operand::Slot(b);
+        let one = Operand::Imm(1);
+
+        // Build the replacement effect chain for the supported ops.
+        let chain: Vec<NanoOp> = match op {
+            IntBinOp::Xor => {
+                let t1 = alloc_slot(p);
+                let t2 = alloc_slot(p);
+                vec![
+                    ib(t1, IntBinOp::Or, w, a, b),
+                    ib(t2, IntBinOp::And, w, a, b),
+                    ib(dst, IntBinOp::Sub, w, Operand::Slot(t1), Operand::Slot(t2)),
+                ]
+            }
+            IntBinOp::Or => {
+                let t1 = alloc_slot(p);
+                let t2 = alloc_slot(p);
+                vec![
+                    ib(t1, IntBinOp::Xor, w, a, b),
+                    ib(t2, IntBinOp::And, w, a, b),
+                    ib(dst, IntBinOp::Add, w, Operand::Slot(t1), Operand::Slot(t2)),
+                ]
+            }
+            IntBinOp::And => {
+                let t1 = alloc_slot(p);
+                let t2 = alloc_slot(p);
+                vec![
+                    ib(t1, IntBinOp::Or, w, a, b),
+                    ib(t2, IntBinOp::Xor, w, a, b),
+                    ib(dst, IntBinOp::Sub, w, Operand::Slot(t1), Operand::Slot(t2)),
+                ]
+            }
+            IntBinOp::Add => {
+                let t1 = alloc_slot(p);
+                let t2 = alloc_slot(p);
+                let t3 = alloc_slot(p);
+                vec![
+                    ib(t1, IntBinOp::Xor, w, a, b),
+                    ib(t2, IntBinOp::And, w, a, b),
+                    ib(t3, IntBinOp::Shl, w, Operand::Slot(t2), one),
+                    ib(dst, IntBinOp::Add, w, Operand::Slot(t1), Operand::Slot(t3)),
+                ]
+            }
+            IntBinOp::Sub => {
+                let t0 = alloc_slot(p); // ~a
+                let t1 = alloc_slot(p); // a ^ b
+                let t2 = alloc_slot(p); // ~a & b
+                let t3 = alloc_slot(p); // (~a & b) << 1
+                vec![
+                    NanoOp::Unary {
+                        dst: t0,
+                        kind: UnaryKind::NotInt(w),
+                        a,
+                    },
+                    ib(t1, IntBinOp::Xor, w, a, b),
+                    ib(t2, IntBinOp::And, w, Operand::Slot(t0), b),
+                    ib(t3, IntBinOp::Shl, w, Operand::Slot(t2), one),
+                    ib(dst, IntBinOp::Sub, w, Operand::Slot(t1), Operand::Slot(t3)),
+                ]
+            }
+            // Mul/div/rem/shifts are left intact for now.
+            _ => continue,
+        };
+
+        splice_chain(p, i, target, chain);
+    }
+}
+
+/// Build an `IntBin` effect.
+fn ib(dst: SlotId, op: IntBinOp, width: IntWidth, a: Operand, b: Operand) -> NanoOp {
+    NanoOp::IntBin { dst, op, width, a, b }
+}
+
+/// Replace state `first` with `chain[0]` and append the rest, chaining each to
+/// the next via `Control::Next` and the final state to `target`. `chain` must
+/// be non-empty; its last effect writes the original destination.
+fn splice_chain(p: &mut Program, first: usize, target: StateId, chain: Vec<NanoOp>) {
+    debug_assert!(!chain.is_empty());
+    let n = chain.len();
+    // Indices the appended states will occupy.
+    let base = p.states.len() as StateId;
+    let mut iter = chain.into_iter();
+
+    // First link reuses `first`.
+    let first_effect = iter.next().unwrap();
+    let first_next = if n == 1 { target } else { base };
+    p.states[first].effect = first_effect;
+    p.states[first].control = Control::Next(first_next);
+
+    for (k, effect) in iter.enumerate() {
+        // This appended state sits at index base + k; the next link is
+        // base + k + 1, except the last which goes to `target`.
+        let next = if k + 1 == n - 1 {
+            target
+        } else {
+            base + (k as StateId) + 1
+        };
+        p.states.push(State {
+            effect,
+            control: Control::Next(next),
+        });
+    }
 }
 
 // ---- distractor injection -------------------------------------------------
