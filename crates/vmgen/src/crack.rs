@@ -308,36 +308,42 @@ pub fn crack(a: &Artifact, pid: ProgramId) -> CrackResult {
     let mut cur = p.entry;
     let mut result = C(0);
 
+    // Collapse each written value immediately: the per-op obfuscation noise
+    // (MBA expansions, entanglement) folds away at once, keeping intermediate
+    // expressions small instead of accumulating into a giant tree.
+    macro_rules! set {
+        ($dst:expr, $e:expr) => {
+            slots[$dst as usize] = simplify($e)
+        };
+    }
+
     for _ in 0..(p.states.len() * 4 + 16) {
         let st = &p.states[cur as usize];
         // Apply the effect.
         match &st.effect {
             NanoOp::Nop => {}
             NanoOp::Move { dst, src } => match oe(src, &slots) {
-                Some(v) => slots[*dst as usize] = v,
+                Some(v) => set!(*dst, v),
                 None => bailed = true,
             },
             NanoOp::IntBin { dst, op, a, b, .. } => match (oe(a, &slots), oe(b, &slots)) {
-                (Some(x), Some(y)) => slots[*dst as usize] = bin(*op, x, y),
+                (Some(x), Some(y)) => set!(*dst, bin(*op, x, y)),
                 _ => bailed = true,
             },
             NanoOp::Unary { dst, kind, a } => {
                 use unlang_vm::UnaryKind;
                 match (kind, oe(a, &slots)) {
-                    (UnaryKind::INeg(_), Some(x)) => slots[*dst as usize] = Neg(Box::new(x)),
-                    (UnaryKind::NotInt(_), Some(x)) => slots[*dst as usize] = Not(Box::new(x)),
+                    (UnaryKind::INeg(_), Some(x)) => set!(*dst, Neg(Box::new(x))),
+                    (UnaryKind::NotInt(_), Some(x)) => set!(*dst, Not(Box::new(x))),
                     _ => bailed = true,
                 }
             }
             NanoOp::ICmp { dst, op, a, b, .. } => {
                 use unlang_ir::CmpOp;
                 match (op, oe(a, &slots), oe(b, &slots)) {
-                    (CmpOp::Eq, Some(x), Some(y)) => {
-                        slots[*dst as usize] = Eq(Box::new(x), Box::new(y))
-                    }
+                    (CmpOp::Eq, Some(x), Some(y)) => set!(*dst, Eq(Box::new(x), Box::new(y))),
                     (CmpOp::Ne, Some(x), Some(y)) => {
-                        slots[*dst as usize] =
-                            bin(IntBinOp::Xor, Eq(Box::new(x), Box::new(y)), C(1))
+                        set!(*dst, bin(IntBinOp::Xor, Eq(Box::new(x), Box::new(y)), C(1)))
                     }
                     _ => bailed = true,
                 }

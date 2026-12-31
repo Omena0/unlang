@@ -49,6 +49,7 @@ fn main() {
         }
         Some("analyze") => analyze_check(),
         Some("crack") => crack_check(),
+        Some("crackhash") => crack_hashcheck(),
         Some("seal") => {
             let path = args.get(2).cloned();
             let key = args.get(3).and_then(|s| parse_u64(s));
@@ -228,6 +229,91 @@ fn bench(iters: u32) {
         client_budget * 1e3,
         if client_budget < 3.0 { "OK" } else { "OVER" }
     );
+}
+
+// ---- a one-way-function check (defeats the algebraic cracker) --------------
+//
+// Instead of an invertible `(serial ^ K) + ADD == TARGET`, gate on
+// `hash(serial) == STORED`, where `hash` includes squaring rounds. Squaring is
+// non-injective and non-invertible as an algebraic chain, so the MBA cracker's
+// solver cannot run it backwards — the attacker is pushed to brute force, whose
+// cost grows with the input keyspace. (This mixing is NOT a cryptographic hash;
+// it defeats symbolic inversion, not a dedicated preimage attack on a small
+// keyspace.)
+
+const HASH_ACCEPT: u64 = 3_735_928_559; // 0xDEADBEEF
+
+fn hash_ref(x: u64) -> u64 {
+    let mut h = x ^ 0x9E37_79B9_7F4A_7C15;
+    h = h.wrapping_mul(h);
+    h ^= h >> 31;
+    h = h.wrapping_add(0xBF58_476D_1CE4_E5B9);
+    h = h.wrapping_mul(h);
+    h ^= h >> 29;
+    h.wrapping_add(0x94D0_49BB_1331_11EB)
+}
+
+fn build_hashcheck() -> (Module, FuncRef) {
+    use unlang_ir::builder::shorthand::{BOOL, I64 as TI64};
+    let mut m = ModuleBuilder::new("hashcheck");
+    let mut f = m.begin_func("check", &[TI64], BOOL, SecurityLevel::Max);
+    let x = f.params()[0];
+
+    let c0 = f.iconst(0x9E37_79B9_7F4A_7C15u64 as i64, IntWidth::I64);
+    let mut h = f.int_bin(IntBinOp::Xor, x, c0);
+    h = f.int_bin(IntBinOp::Mul, h, h);
+    let s1 = f.iconst(31, IntWidth::I64);
+    let sh1 = f.int_bin(IntBinOp::LShr, h, s1);
+    h = f.int_bin(IntBinOp::Xor, h, sh1);
+    let c1 = f.iconst(0xBF58_476D_1CE4_E5B9u64 as i64, IntWidth::I64);
+    h = f.int_bin(IntBinOp::Add, h, c1);
+    h = f.int_bin(IntBinOp::Mul, h, h);
+    let s2 = f.iconst(29, IntWidth::I64);
+    let sh2 = f.int_bin(IntBinOp::LShr, h, s2);
+    h = f.int_bin(IntBinOp::Xor, h, sh2);
+    let c2 = f.iconst(0x94D0_49BB_1331_11EBu64 as i64, IntWidth::I64);
+    h = f.int_bin(IntBinOp::Add, h, c2);
+
+    let stored = f.iconst(hash_ref(HASH_ACCEPT) as i64, IntWidth::I64);
+    let r = f.icmp(CmpOp::Eq, h, stored);
+    f.ret(Some(r));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+/// Red-team: run the MBA cracker against the one-way (hash-gated) check, which
+/// it should fail to invert — demonstrating the countermeasure.
+fn crack_hashcheck() {
+    use std::time::Instant;
+    use unlang_vmgen::crack_entry;
+
+    let (module, r) = build_hashcheck();
+    let artifact = lower_module(&module, GenOptions::production(0xA5A5));
+
+    // Sanity: the gate really accepts its secret.
+    let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(HASH_ACCEPT, IntWidth::I64)]);
+    let accepts = matches!(obs.ret, Some(Value::Bool(true)));
+
+    let t0 = Instant::now();
+    let res = crack_entry(&artifact);
+    let elapsed = t0.elapsed();
+
+    println!("MBA-aware crack of the ONE-WAY (hash-gated) check:\n");
+    println!("  gate accepts its secret serial : {accepts}");
+    println!("  recovered predicate : {}", res.predicate);
+    println!("  bailed on unsupported op : {}", res.bailed);
+    match res.recovered_input {
+        Some(x) => println!("  recovered serial : {x}  (UNEXPECTED — hash was invertible!)"),
+        None => println!("  recovered serial : NONE — solver could not invert the hash"),
+    }
+    println!("\n  time: {:.3} ms", elapsed.as_secs_f64() * 1e3);
+    println!(
+        "  => squaring rounds make the predicate non-invertible to the algebraic\n     \
+         attack; the attacker is forced to brute-force the input space (cheap for\n     \
+         this 32-bit demo, infeasible for a real key/password-sized secret)."
+    );
+    let _ = r;
 }
 
 /// Red-team: automatically crack the obfuscated keycheck end to end, recover an

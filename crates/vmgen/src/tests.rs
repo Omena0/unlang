@@ -438,3 +438,64 @@ fn mba_crack_recovers_the_secret_across_seeds() {
         );
     }
 }
+
+fn hash_ref_test(x: u64) -> u64 {
+    let mut h = x ^ 0x9E37_79B9_7F4A_7C15;
+    h = h.wrapping_mul(h);
+    h ^= h >> 31;
+    h = h.wrapping_add(0xBF58_476D_1CE4_E5B9);
+    h = h.wrapping_mul(h);
+    h ^= h >> 29;
+    h.wrapping_add(0x94D0_49BB_1331_11EB)
+}
+
+fn build_oneway() -> (Module, FuncRef) {
+    use unlang_ir::builder::shorthand::{BOOL, I64 as TI64};
+    const ACCEPT: u64 = 3_735_928_559;
+    let mut m = ModuleBuilder::new("oneway");
+    let mut f = m.begin_func("check", &[TI64], BOOL, SecurityLevel::Max);
+    let x = f.params()[0];
+    let c0 = f.iconst(0x9E37_79B9_7F4A_7C15u64 as i64, IntWidth::I64);
+    let mut h = f.int_bin(IntBinOp::Xor, x, c0);
+    h = f.int_bin(IntBinOp::Mul, h, h);
+    let s1 = f.iconst(31, IntWidth::I64);
+    let sh1 = f.int_bin(IntBinOp::LShr, h, s1);
+    h = f.int_bin(IntBinOp::Xor, h, sh1);
+    let c1 = f.iconst(0xBF58_476D_1CE4_E5B9u64 as i64, IntWidth::I64);
+    h = f.int_bin(IntBinOp::Add, h, c1);
+    h = f.int_bin(IntBinOp::Mul, h, h);
+    let s2 = f.iconst(29, IntWidth::I64);
+    let sh2 = f.int_bin(IntBinOp::LShr, h, s2);
+    h = f.int_bin(IntBinOp::Xor, h, sh2);
+    let c2 = f.iconst(0x94D0_49BB_1331_11EBu64 as i64, IntWidth::I64);
+    h = f.int_bin(IntBinOp::Add, h, c2);
+    let stored = f.iconst(hash_ref_test(ACCEPT) as i64, IntWidth::I64);
+    let r = f.icmp(CmpOp::Eq, h, stored);
+    f.ret(Some(r));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+#[test]
+fn one_way_check_defeats_the_cracker() {
+    // The hash-gated check must (a) still accept its secret, and (b) leave the
+    // MBA cracker unable to invert it — recovered_input is None though no op
+    // was unsupported. This is the countermeasure that beats the solver: the
+    // squaring rounds are non-invertible, forcing brute force.
+    let (m, r) = build_oneway();
+    let a = gen_obf(&m, 0xA5A5);
+
+    // Correctness: the gate accepts its secret.
+    let obs = vm::observe(&a, ProgramId(r.0), &[i64v(3_735_928_559)]);
+    assert_eq!(obs.ret, Some(Value::Bool(true)));
+
+    // The cracker recovers the predicate but cannot invert it.
+    let res = crate::crack_entry(&a);
+    assert!(!res.bailed, "cracker bailed instead of failing to invert");
+    assert!(
+        res.recovered_input.is_none(),
+        "one-way gate was invertible: recovered {:?}",
+        res.recovered_input
+    );
+}
