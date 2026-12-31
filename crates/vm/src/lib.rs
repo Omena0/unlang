@@ -8,6 +8,7 @@
 pub mod artifact;
 pub mod exec;
 pub mod fault;
+pub mod serialize;
 
 pub use artifact::{
     Artifact, Control, GenMeta, GlobalInit, NanoOp, Operand, Program, ProgramId, State, StateId,
@@ -15,6 +16,7 @@ pub use artifact::{
 };
 pub use exec::{Fault, Vm};
 pub use fault::FaultReporter;
+pub use serialize::{decode, encode, DecodeError};
 
 use unlang_rtcore::{BuiltinHost, Host, HostEvent, Value};
 

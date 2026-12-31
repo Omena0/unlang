@@ -24,8 +24,34 @@ fn main() {
             });
             run_check(n);
         }
+        Some("emit") => {
+            let path = args.get(2).cloned().unwrap_or_else(|| {
+                eprintln!("usage: unlang emit <outfile> [seed]");
+                std::process::exit(2);
+            });
+            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0xA5A5);
+            emit_check(&path, seed);
+        }
+        Some("runfile") => {
+            let path = args.get(2).cloned();
+            let n: Option<i64> = args.get(3).and_then(|s| s.parse().ok());
+            match (path, n) {
+                (Some(p), Some(n)) => run_file(&p, n),
+                _ => {
+                    eprintln!("usage: unlang runfile <artifact-file> <serial-as-i64>");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("bench") => {
+            let iters: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
+            bench(iters);
+        }
         Some(other) => {
-            eprintln!("unknown subcommand {other:?}; try `demo`, `vm`, `dump` or `check <n>`");
+            eprintln!(
+                "unknown subcommand {other:?}; try `demo`, `vm`, `dump`, `check <n>`, \
+                 `emit <file> [seed]`, `runfile <file> <n>` or `bench [iters]`"
+            );
             std::process::exit(2);
         }
     }
@@ -84,6 +110,98 @@ fn run_check(n: i64) {
     let obs = unlang_vm::observe(&artifact, unlang_vm::ProgramId(r.0), &[Value::Int(n as u64, IntWidth::I64)]);
     let accepted = matches!(obs.ret, Some(Value::Bool(true)));
     println!("check({n}) = {} (ret {:?})", if accepted { "ACCEPTED" } else { "rejected" }, obs.ret);
+}
+
+/// Generate a production keycheck artifact and serialize it to a file — the
+/// server-side "compile and ship" step. The file plus the fixed VM is all a
+/// client needs.
+fn emit_check(path: &str, seed: u64) {
+    let (module, _) = build_check();
+    let artifact = lower_module(&module, GenOptions::production(seed));
+    let bytes = unlang_vm::encode(&artifact);
+    if let Err(e) = std::fs::write(path, &bytes) {
+        eprintln!("failed to write {path}: {e}");
+        std::process::exit(1);
+    }
+    println!(
+        "wrote {path}: {} bytes (seed {seed}, {} states)",
+        bytes.len(),
+        artifact.meta.total_states,
+    );
+}
+
+/// Load a serialized artifact from disk and run the check — the client-side
+/// "receive and run" step, using only the bytes and the fixed interpreter.
+fn run_file(path: &str, n: i64) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let artifact = match unlang_vm::decode(&bytes) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("not a valid artifact: {e}");
+            std::process::exit(1);
+        }
+    };
+    let obs = unlang_vm::observe_entry(&artifact, &[Value::Int(n as u64, IntWidth::I64)]);
+    let accepted = matches!(obs.ret, Some(Value::Bool(true)));
+    println!(
+        "runfile {path} check({n}) = {} (ret {:?})",
+        if accepted { "ACCEPTED" } else { "rejected" },
+        obs.ret
+    );
+}
+
+/// Benchmark the server→client pipeline: per-artifact generation+obfuscation,
+/// serialized size, and client-side decode+first-run. Validates the startup
+/// budget (target: a few seconds of client overhead on a modern machine).
+fn bench(iters: u32) {
+    use std::time::Instant;
+
+    let (module, _) = build_check();
+
+    // Server side: generate a distinct production artifact each iteration.
+    let t0 = Instant::now();
+    let mut last = lower_module(&module, GenOptions::production(0));
+    for s in 1..iters as u64 {
+        last = lower_module(&module, GenOptions::production(s));
+    }
+    let gen_total = t0.elapsed();
+
+    let bytes = unlang_vm::encode(&last);
+
+    // Serialize timing (separate, on the last artifact repeatedly).
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let _ = unlang_vm::encode(&last);
+    }
+    let enc_total = t1.elapsed();
+
+    // Client side: decode + first run each iteration.
+    let input = [Value::Int(3_735_928_559u64, IntWidth::I64)];
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let a = unlang_vm::decode(&bytes).expect("decode");
+        let _ = unlang_vm::observe_entry(&a, &input);
+    }
+    let client_total = t2.elapsed();
+
+    let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / iters as f64;
+    println!("benchmark over {iters} iterations (keycheck, production builds):");
+    println!("  server generate+obfuscate : {:8.1} us/artifact", per(gen_total));
+    println!("  serialize                 : {:8.1} us/artifact", per(enc_total));
+    println!("  client decode+first run   : {:8.1} us/artifact", per(client_total));
+    println!("  serialized size           : {} bytes", bytes.len());
+    let client_budget = per(client_total) / 1e6;
+    println!(
+        "  client startup overhead   : {:.3} ms  (budget ~3 s: {})",
+        client_budget * 1e3,
+        if client_budget < 3.0 { "OK" } else { "OVER" }
+    );
 }
 
 /// Build `fn main() { print_i64(sum(1..=n)); }`-style demo module.

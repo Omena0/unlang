@@ -318,3 +318,38 @@ fn amix_i32_edges() {
     ];
     assert_verified(verify_cases(&m, &a, r, &cases));
 }
+
+// ---- serialization --------------------------------------------------------
+
+#[test]
+fn serialized_artifacts_round_trip_byte_stable_and_behaviourally() {
+    // Cover the full op vocabulary used by the sample programs, plain and
+    // obfuscated, with representative inputs per program.
+    let cases: Vec<(fn() -> (Module, FuncRef), bool, u64, Vec<Vec<Value>>)> = vec![
+        (build_add, false, 0, vec![vec![i64v(3), i64v(4)], vec![i64v(-9), i64v(2)]]),
+        (build_abs, true, 101, vec![vec![i64v(-5)], vec![i64v(7)]]),
+        (build_amix, true, 102, vec![vec![i32v(-7), i32v(3)], vec![i32v(10), i32v(0)]]),
+        (build_sum, true, 103, vec![vec![i64v(100)], vec![i64v(0)]]),
+        (build_factorial, true, 104, vec![vec![i64v(10)], vec![i64v(0)]]),
+        (build_mem, true, 105, vec![vec![i64v(42)]]),
+        (build_io, true, 106, vec![vec![]]),
+    ];
+
+    for (build, obf, seed, inputs) in cases {
+        let (m, r) = build();
+        let a = if obf { gen_obf(&m, seed) } else { gen(&m) };
+
+        let bytes = vm::encode(&a);
+        let decoded = vm::decode(&bytes).expect("decode must succeed");
+
+        // Byte-stable: re-encoding the decoded artifact reproduces the bytes.
+        assert_eq!(bytes, vm::encode(&decoded), "re-encode mismatch");
+
+        // Behaviourally identical: same observation on every sample input.
+        for input in &inputs {
+            let before = vm::observe(&a, ProgramId(r.0), input);
+            let after = vm::observe(&decoded, ProgramId(r.0), input);
+            assert_eq!(before, after, "decoded artifact diverged on {input:?}");
+        }
+    }
+}
