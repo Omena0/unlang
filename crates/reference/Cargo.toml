@@ -1,0 +1,10 @@
+[package]
+name = "unlang-reference"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Reference interpreter for unlang IR: the correctness oracle."
+
+[dependencies]
+unlang-ir.workspace = true

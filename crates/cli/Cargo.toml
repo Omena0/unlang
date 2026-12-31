@@ -1,0 +1,15 @@
+[package]
+name = "unlang-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Driver CLI for the unlang toolchain."
+
+[[bin]]
+name = "unlang"
+path = "src/main.rs"
+
+[dependencies]
+unlang-ir.workspace = true
+unlang-reference.workspace = true
