@@ -130,6 +130,47 @@ impl SecurityLevel {
     }
 }
 
+/// Classification of an *upward* trust edge — a value produced at a lower
+/// security level feeding a consumer that runs at a higher one. This is the
+/// integrity direction (the mirror of [`DowngradeVerdict`]'s confidentiality
+/// direction): the danger is attacker-controlled `unsafe` data reaching a
+/// protected decision (an auth check, a secure store, a branch that gates a
+/// paid feature — the classic cheat vector).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TaintVerdict {
+    /// Not a tainting edge: the producer is itself virtualized (trusted within
+    /// the client-authority ceiling), or the consumer is no more protected.
+    Ok,
+    /// `unsafe` data reaches `normal`/`safe` logic — review it; validate or
+    /// authenticate the value, or move the decision server-side.
+    Warn,
+    /// `unsafe` (attacker-controlled) data reaches a `secure`/`max` decision.
+    /// Treated as an error by default: the client can forge this value freely,
+    /// so the protected decision is not actually protected.
+    Error,
+}
+
+impl SecurityLevel {
+    /// Classify an upward trust edge from `self` (producer) into a consumer that
+    /// runs at `consumer`. Only `unsafe` producers taint — every virtualized
+    /// level is trusted relative to the others (you may always treat already
+    /// protected data as more protected). See [`TaintVerdict`].
+    pub fn trust_into(self, consumer: SecurityLevel) -> TaintVerdict {
+        if self != SecurityLevel::Unsafe || consumer <= self {
+            return TaintVerdict::Ok;
+        }
+        if consumer >= SecurityLevel::Secure {
+            TaintVerdict::Error
+        } else if consumer >= SecurityLevel::Normal {
+            TaintVerdict::Warn
+        } else {
+            // unsafe data into instant/fast/quick logic: still unprotected in
+            // practice, not worth a diagnostic on its own.
+            TaintVerdict::Ok
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +202,23 @@ mod tests {
         assert_eq!(Fast.transition_to(Unsafe), Error);
         assert_eq!(Max.transition_to(Secure), Warn);
         assert_eq!(Max.transition_to(Normal), Error);
+    }
+
+    #[test]
+    fn taint_rules() {
+        use SecurityLevel::*;
+        use TaintVerdict as T;
+        // Only unsafe producers taint.
+        assert_eq!(Normal.trust_into(Max), T::Ok);
+        assert_eq!(Secure.trust_into(Max), T::Ok);
+        // unsafe into a secure/max decision is an error (the cheat vector).
+        assert_eq!(Unsafe.trust_into(Secure), T::Error);
+        assert_eq!(Unsafe.trust_into(Max), T::Error);
+        // unsafe into normal/safe logic warns.
+        assert_eq!(Unsafe.trust_into(Normal), T::Warn);
+        assert_eq!(Unsafe.trust_into(Safe), T::Warn);
+        // unsafe staying low is fine.
+        assert_eq!(Unsafe.trust_into(Unsafe), T::Ok);
+        assert_eq!(Unsafe.trust_into(Fast), T::Ok);
     }
 }

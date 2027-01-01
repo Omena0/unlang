@@ -24,9 +24,10 @@ mod instr;
 mod module;
 pub mod builder;
 pub mod secure;
+pub mod secflow;
 
 pub use ty::{FloatWidth, FuncType, IntWidth, Type};
-pub use security::SecurityLevel;
+pub use security::{DowngradeVerdict, SecurityLevel, TaintVerdict};
 pub use instr::{
     CmpOp, Const, FloatBinOp, HostCallId, Instr, IntBinOp, Op, Terminator, UnaryOp,
 };
