@@ -11,7 +11,7 @@ use core::fmt;
 
 /// The standard protection ordering, least to most protected.
 ///
-/// `native < none < instant < fast < quick < normal < safe < secure < max`
+/// `unsafe < none < instant < fast < quick < normal < safe < secure < max`
 ///
 /// The discriminants are the canonical ordinal used by the downgrade checker:
 /// a downward transition of one level warns, two or more is an error (with the
@@ -19,8 +19,16 @@ use core::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum SecurityLevel {
-    /// Executes outside the VM. Attacker-controlled, untrusted.
-    Native = 0,
+    /// The escape hatch (frontend: `unsafe { ... }`, cf. Rust). The developer
+    /// asserts this code is *not security-relevant*: it does not matter if the
+    /// user reads, modifies, or intercepts it — plaintext config, keybinds, UI
+    /// preferences. It compiles to plain, unprotected code (no obfuscation, no
+    /// integrity self-check, no secure cells; a future backend emits it as real
+    /// native code), so it is fast. Precisely because it is unprotected it is
+    /// **attacker-controlled**: any value that leaves an `unsafe` region must be
+    /// treated by higher-security code as untrusted input, exactly like data off
+    /// the network. Real secure state lives on the server.
+    Unsafe = 0,
     /// In VM 1, no optional obfuscation or network protection.
     None = 1,
     Instant = 2,
@@ -34,7 +42,7 @@ pub enum SecurityLevel {
 
 impl SecurityLevel {
     pub const ALL: [SecurityLevel; 9] = [
-        SecurityLevel::Native,
+        SecurityLevel::Unsafe,
         SecurityLevel::None,
         SecurityLevel::Instant,
         SecurityLevel::Fast,
@@ -53,7 +61,7 @@ impl SecurityLevel {
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            SecurityLevel::Native => "native",
+            SecurityLevel::Unsafe => "unsafe",
             SecurityLevel::None => "none",
             SecurityLevel::Instant => "instant",
             SecurityLevel::Fast => "fast",
@@ -65,10 +73,20 @@ impl SecurityLevel {
         }
     }
 
-    /// Does this level run inside the protected VM (as opposed to native)?
+    /// Does this level run inside the protected VM? `unsafe` code is the sole
+    /// exception — it runs as plain, unprotected (eventually native) code.
     #[inline]
     pub fn is_virtualized(self) -> bool {
-        self != SecurityLevel::Native
+        self != SecurityLevel::Unsafe
+    }
+
+    /// Whether the generator applies its obfuscation / diversity stack to this
+    /// level. `unsafe` code is explicitly out of the threat model, so it is
+    /// never obfuscated. (Per-level *intensity* scaling above this floor is a
+    /// future refinement; for now every virtualized level obfuscates alike.)
+    #[inline]
+    pub fn obfuscates(self) -> bool {
+        self.is_virtualized()
     }
 }
 
@@ -140,7 +158,7 @@ mod tests {
         assert_eq!(Fast.transition_to(Instant), Allowed);
         assert_eq!(Instant.transition_to(None), Allowed);
         // Two or more is always an error, even from a low source.
-        assert_eq!(Fast.transition_to(Native), Error);
+        assert_eq!(Fast.transition_to(Unsafe), Error);
         assert_eq!(Max.transition_to(Secure), Warn);
         assert_eq!(Max.transition_to(Normal), Error);
     }

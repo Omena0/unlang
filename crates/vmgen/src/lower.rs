@@ -75,6 +75,14 @@ pub fn lower_module(module: &Module, opts: GenOptions) -> Artifact {
     if opts.obfuscate {
         use unlang_rtcore::rng::SplitMix64;
         for (i, p) in programs.iter_mut().enumerate() {
+            // Respect the per-function security level: `unsafe` code is the
+            // developer's explicit escape hatch ("this is not security-relevant")
+            // and is never obfuscated, so it stays fast. Every other (virtualized)
+            // level gets the full stack. The function order matches `programs`,
+            // so `module.funcs[i]` is this program's source function.
+            if !module.funcs[i].sig.security.obfuscates() {
+                continue;
+            }
             // Derive a distinct, reproducible sub-seed per program so programs
             // diversify independently yet the whole build stays seed-driven.
             let mut rng = SplitMix64::new(opts.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));

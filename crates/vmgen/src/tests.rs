@@ -547,6 +547,91 @@ fn secure_cell_tamper_corrupts_without_a_branch() {
     assert_verified(verify_random(&m, &a, r, 300, 0x1357));
 }
 
+// ---- `unsafe` escape hatch ------------------------------------------------
+
+/// `(module, unsafe_fn, secure_fn)`. `prefs` is an `unsafe` (escape-hatch)
+/// function — the "save a keybind" kind of code that is not security-relevant;
+/// `secret` is a `Secure` function in the same module. They let us check that
+/// obfuscation is applied per-function: the `unsafe` one is left untouched, the
+/// secure one is transformed.
+fn build_mixed_security() -> (Module, FuncRef, FuncRef) {
+    use unlang_ir::builder::shorthand::I64 as TI64;
+    let mut m = ModuleBuilder::new("mixed");
+
+    // unsafe: a trivial, not-security-relevant computation.
+    let mut u = m.begin_func("prefs", &[TI64], TI64, SecurityLevel::Unsafe);
+    let up = u.params()[0];
+    let k = u.iconst(7, IntWidth::I64);
+    let us = u.int_bin(IntBinOp::Add, up, k);
+    u.ret(Some(us));
+    let unsafe_fn = m.finish_func(u);
+
+    // secure: several dependent ops so the diversity passes visibly transform it.
+    let mut f = m.begin_func("secret", &[TI64], TI64, SecurityLevel::Secure);
+    let p = f.params()[0];
+    let c1 = f.iconst(0x1F, IntWidth::I64);
+    let a = f.int_bin(IntBinOp::Xor, p, c1);
+    let b = f.int_bin(IntBinOp::Mul, a, a);
+    let c2 = f.iconst(3, IntWidth::I64);
+    let c = f.int_bin(IntBinOp::Add, b, c2);
+    let d = f.int_bin(IntBinOp::Sub, c, p);
+    f.ret(Some(d));
+    let secure_fn = m.finish_func(f);
+    m.set_entry(secure_fn);
+    (m.finish(), unsafe_fn, secure_fn)
+}
+
+#[test]
+fn unsafe_functions_are_never_obfuscated() {
+    let (m, unsafe_fn, secure_fn) = build_mixed_security();
+    // Identical options except `obfuscate`, so any difference is the obfuscator
+    // alone (not the debug-name stripping that differs between debug/production).
+    let seed = 0x5A17;
+    let plain = lower_module(
+        &m,
+        GenOptions {
+            seed,
+            debug: false,
+            obfuscate: false,
+        },
+    );
+    let obf = lower_module(
+        &m,
+        GenOptions {
+            seed,
+            debug: false,
+            obfuscate: true,
+        },
+    );
+
+    // The `unsafe` program is byte-for-byte identical whether or not the build
+    // obfuscates: the escape hatch opts out of the whole diversity stack.
+    let up = unsafe_fn.0 as usize;
+    assert_eq!(
+        format!("{:?}", plain.programs[up]),
+        format!("{:?}", obf.programs[up]),
+        "unsafe function was altered by the obfuscator"
+    );
+
+    // The `Secure` program in the same module *is* transformed by obfuscation,
+    // proving the gating is per-function, not whole-artifact.
+    let sp = secure_fn.0 as usize;
+    assert_ne!(
+        format!("{:?}", plain.programs[sp]),
+        format!("{:?}", obf.programs[sp]),
+        "secure function should have been obfuscated"
+    );
+}
+
+#[test]
+fn mixed_security_module_still_matches_oracle() {
+    // Correctness is independent of the per-function protection choice.
+    let (m, unsafe_fn, secure_fn) = build_mixed_security();
+    let a = gen_obf(&m, 0x99);
+    assert_verified(verify_random(&m, &a, unsafe_fn, 300, 0x1));
+    assert_verified(verify_random(&m, &a, secure_fn, 300, 0x2));
+}
+
 // ---- execution-integrity self-check ---------------------------------------
 
 /// Returns `(module, guarded_entry, target)`. `target` is a protected function
