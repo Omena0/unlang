@@ -188,10 +188,12 @@ impl FunctionBuilder {
         self.push(Some(ty), Op::Const(c)).unwrap()
     }
 
-    /// The per-run root secret (`i64`), supplied by the runtime. See
-    /// [`crate::Op::RootKey`]. Use it as the key for [`crate::secure`] cells.
-    pub fn root_key(&mut self) -> ValueId {
-        self.push(Some(Type::Int(IntWidth::I64)), Op::RootKey).unwrap()
+    /// Word `w` (0..4) of the per-run 256-bit root secret (`i64`), supplied by
+    /// the runtime. See [`crate::Op::RootKey`]. The [`crate::secure`] cell
+    /// emitters pull all four words themselves; callers rarely need this.
+    pub fn root_key_word(&mut self, w: u8) -> ValueId {
+        debug_assert!(w < 4, "root key has 4 words");
+        self.push(Some(Type::Int(IntWidth::I64)), Op::RootKey(w)).unwrap()
     }
 
     pub fn iconst(&mut self, value: i64, width: IntWidth) -> ValueId {

@@ -302,7 +302,7 @@ pub fn crack(a: &Artifact, pid: ProgramId) -> CrackResult {
             // The per-run secret is unknowable to a static attacker: modelling it
             // as an unresolved value is exactly right — a cell bound to it cannot
             // be symbolically folded without running the keyed process.
-            Operand::GlobalAddr(_) | Operand::RootKey => None,
+            Operand::GlobalAddr(_) | Operand::RootKey(_) => None,
         }
     };
 

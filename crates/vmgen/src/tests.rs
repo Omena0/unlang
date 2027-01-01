@@ -443,73 +443,67 @@ fn mba_crack_recovers_the_secret_across_seeds() {
 
 const SCELL_NONCE: u64 = 0x00C0_FFEE;
 
-/// `fn(key, value) -> i64`: secure-store `value` into a 16-byte cell, then
-/// secure-load it back. Must return `value` for every key — and the oracle
-/// agrees, which proves the emitted mix64 gadget matches the reference decode
-/// bit-for-bit, even after obfuscation mangles it.
-fn build_secure_roundtrip() -> (Module, FuncRef) {
+/// `fn(value) -> i64`: secure-store `value` into a 24-byte cell using the
+/// runtime root key (the realistic path — the key is never a parameter), then
+/// secure-load it back. Must return `value`, and the oracle must agree, proving
+/// the emitted one-way gadget is bit-exact even after obfuscation mangles it.
+fn build_secure_rooted() -> (Module, FuncRef) {
     use unlang_ir::builder::shorthand::I64 as TI64;
-    use unlang_ir::secure::{emit_secure_load, emit_secure_store};
+    use unlang_ir::secure::{emit_secure_load, emit_secure_store, CELL_WORDS};
     use unlang_ir::Type;
-    let mut m = ModuleBuilder::new("scell_rt");
-    let mut f = m.begin_func("rt", &[TI64, TI64], TI64, SecurityLevel::Secure);
-    let p = f.params();
-    let (key, value) = (p[0], p[1]);
-    let cell = f.alloca(Type::array(TI64, 2));
-    emit_secure_store(&mut f, key, cell, SCELL_NONCE, value);
-    let got = emit_secure_load(&mut f, key, cell, SCELL_NONCE);
+    let mut m = ModuleBuilder::new("scell_rooted");
+    let mut f = m.begin_func("rooted", &[TI64], TI64, SecurityLevel::Secure);
+    let value = f.params()[0];
+    let cell = f.alloca(Type::array(TI64, CELL_WORDS));
+    emit_secure_store(&mut f, cell, SCELL_NONCE, value);
+    let got = emit_secure_load(&mut f, cell, SCELL_NONCE);
     f.ret(Some(got));
     let rf = m.finish_func(f);
     m.set_entry(rf);
     (m.finish(), rf)
 }
 
-/// `fn(key, value, attacker_delta) -> i64`: store a secure cell, then XOR
-/// `attacker_delta` into the encrypted word in memory (a simulated memory-editor
-/// write), then secure-load. With `delta == 0` the load returns `value`; with
-/// any nonzero delta the result avalanches to garbage — and there is no branch
-/// in the load for the attacker to NOP.
+/// `fn(value, attacker_delta) -> i64`: store a secure cell, then XOR
+/// `attacker_delta` into the ciphertext word in memory (a simulated
+/// memory-editor write), then secure-load. `delta == 0` returns `value`; any
+/// nonzero delta avalanches to garbage — with no branch in the load to NOP.
 fn build_secure_tamper() -> (Module, FuncRef) {
     use unlang_ir::builder::shorthand::I64 as TI64;
-    use unlang_ir::secure::{emit_secure_load, emit_secure_store};
+    use unlang_ir::secure::{emit_secure_load, emit_secure_store, CELL_WORDS};
     use unlang_ir::{IntBinOp as Ibo, Type};
     let mut m = ModuleBuilder::new("scell_tamper");
-    let mut f = m.begin_func("tamper", &[TI64, TI64, TI64], TI64, SecurityLevel::Secure);
+    let mut f = m.begin_func("tamper", &[TI64, TI64], TI64, SecurityLevel::Secure);
     let p = f.params();
-    let (key, value, delta) = (p[0], p[1], p[2]);
-    let cell = f.alloca(Type::array(TI64, 2));
-    emit_secure_store(&mut f, key, cell, SCELL_NONCE, value);
+    let (value, delta) = (p[0], p[1]);
+    let cell = f.alloca(Type::array(TI64, CELL_WORDS));
+    emit_secure_store(&mut f, cell, SCELL_NONCE, value);
     // Simulated tamper: enc_word ^= attacker_delta, in place.
     let zero = f.iconst(0, IntWidth::I64);
     let enc_ptr = f.ptr_offset(cell, zero, 8, TI64);
     let cur = f.load(enc_ptr, TI64);
     let tampered = f.int_bin(Ibo::Xor, cur, delta);
     f.store(enc_ptr, tampered);
-    let got = emit_secure_load(&mut f, key, cell, SCELL_NONCE);
+    let got = emit_secure_load(&mut f, cell, SCELL_NONCE);
     f.ret(Some(got));
     let rf = m.finish_func(f);
     m.set_entry(rf);
     (m.finish(), rf)
 }
 
-/// `fn(value) -> i64`: like `build_secure_roundtrip`, but the key comes from the
-/// runtime via the `RootKey` intrinsic (the realistic path — the caller never
-/// supplies the key), not from a parameter.
-fn build_secure_rooted() -> (Module, FuncRef) {
-    use unlang_ir::builder::shorthand::I64 as TI64;
-    use unlang_ir::secure::{emit_secure_load, emit_secure_store};
-    use unlang_ir::Type;
-    let mut m = ModuleBuilder::new("scell_rooted");
-    let mut f = m.begin_func("rooted", &[TI64], TI64, SecurityLevel::Secure);
-    let value = f.params()[0];
-    let key = f.root_key();
-    let cell = f.alloca(Type::array(TI64, 2));
-    emit_secure_store(&mut f, key, cell, SCELL_NONCE, value);
-    let got = emit_secure_load(&mut f, key, cell, SCELL_NONCE);
-    f.ret(Some(got));
-    let rf = m.finish_func(f);
-    m.set_entry(rf);
-    (m.finish(), rf)
+#[test]
+fn secure_cell_round_trips_on_vm_and_oracle() {
+    let (m, r) = build_secure_rooted();
+    // Concrete: a "coin balance" survives a store/load on both plain & obfuscated.
+    for a in [gen(&m), gen_obf(&m, 0x5EC)] {
+        let obs = vm::observe(&a, ProgramId(r.0), &[i64v(1000)]);
+        assert_eq!(obs.ret, Some(i64v(1000)), "secure cell did not round-trip");
+    }
+    // The emitted one-way gadget matches the oracle for random values, plain and
+    // obfuscated — i.e. it stays bit-exact after mangling.
+    let plain = gen(&m);
+    assert_verified(verify_random(&m, &plain, r, 400, 0xABC));
+    let obf = gen_obf(&m, 0x5EC);
+    assert_verified(verify_random(&m, &obf, r, 400, 0xDEF));
 }
 
 #[test]
@@ -519,52 +513,32 @@ fn secure_cell_binds_to_the_runtime_root_key() {
     let (m, r) = build_secure_rooted();
     let a = gen_obf(&m, 0x4217);
 
-    // Round-trips under the default (dev) key, and the oracle agrees — the
-    // RootKey intrinsic lowers and runs correctly through the mangled gadget.
-    assert_verified(verify_random(&m, &a, r, 300, 0x9E1));
-
-    // And it round-trips under *any* runtime-supplied session key: the cell is
-    // bound to whatever key the VM holds, which is how a server hands each
-    // client its own per-session encoding with no key in the artifact.
-    for key in [0u64, 1, 0xDEAD_BEEF_CAFE, u64::MAX] {
+    // Round-trips under any runtime-supplied 256-bit session key: the cell binds
+    // to whatever key the VM holds, which is how a server hands each client its
+    // own per-session encoding with no key in the artifact.
+    for seed in [0u8, 1, 0x5A, 0xFF] {
+        let key = [seed; 32];
         let mut host = BuiltinHost::new();
         let mut vm = Vm::new(&a, &mut host).with_root_key(key);
         let ret = vm.run_typed(ProgramId(r.0), &[i64v(1000)]).unwrap();
-        assert_eq!(ret, Some(i64v(1000)), "rooted cell failed under key {key:#x}");
+        assert_eq!(ret, Some(i64v(1000)), "rooted cell failed under key byte {seed:#x}");
     }
-}
-
-#[test]
-fn secure_cell_round_trips_on_vm_and_oracle() {
-    let (m, r) = build_secure_roundtrip();
-    // Concrete: a "coin balance" survives a store/load on both plain & obfuscated.
-    for a in [gen(&m), gen_obf(&m, 0x5EC)] {
-        let obs = vm::observe(&a, ProgramId(r.0), &[i64v(0x1234_5678), i64v(1000)]);
-        assert_eq!(obs.ret, Some(i64v(1000)), "secure cell did not round-trip");
-    }
-    // Exhaustive-ish: the emitted gadget matches the oracle for random keys/values,
-    // plain and obfuscated — i.e. the mix64 gadget is bit-exact after mangling.
-    let plain = gen(&m);
-    assert_verified(verify_random(&m, &plain, r, 400, 0xABC));
-    let obf = gen_obf(&m, 0x5EC);
-    assert_verified(verify_random(&m, &obf, r, 400, 0xDEF));
 }
 
 #[test]
 fn secure_cell_tamper_corrupts_without_a_branch() {
     let (m, r) = build_secure_tamper();
     let a = gen_obf(&m, 0x7A3);
-    let key = i64v(0x0BAD_F00D);
     let val = i64v(1000);
 
     // No tamper (delta == 0): exact value returned.
-    let clean = vm::observe(&a, ProgramId(r.0), &[key, val, i64v(0)]);
+    let clean = vm::observe(&a, ProgramId(r.0), &[val, i64v(0)]);
     assert_eq!(clean.ret, Some(val), "clean load must return the value");
 
     // Any nonzero edit to the stored ciphertext yields something other than the
     // real value (the classic cheat-engine "set coins to 999999" write fails).
     for d in [1i64, 2, 0x100, -1, 999_999, 1 << 40] {
-        let obs = vm::observe(&a, ProgramId(r.0), &[key, val, i64v(d)]);
+        let obs = vm::observe(&a, ProgramId(r.0), &[val, i64v(d)]);
         assert_ne!(obs.ret, Some(val), "tamper delta {d} slipped through unchanged");
     }
 

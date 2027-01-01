@@ -277,9 +277,9 @@ impl<'a> FnLowerer<'a> {
                 dst: dst(),
                 src: const_operand(c),
             },
-            Op::RootKey => NanoOp::Move {
+            Op::RootKey(w) => NanoOp::Move {
                 dst: dst(),
-                src: Operand::RootKey,
+                src: Operand::RootKey(*w),
             },
             Op::Unary(u, a) => NanoOp::Unary {
                 dst: dst(),

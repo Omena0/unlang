@@ -189,13 +189,13 @@ pub enum Op {
     /// of host calls (and of host calls w.r.t. memory they observe), but is
     /// free to reorder everything else around them.
     HostCall { host: HostCallId, args: Vec<ValueId> },
-    /// The per-run root secret, as an `i64`. Supplied by the runtime (the
-    /// server-minted session key online; a fixed dev key locally), never a
-    /// compile-time constant. It is the key material that [`crate::secure`]
-    /// cells are bound to. It lives in a VM register, not in scannable memory,
-    /// and is opaque to static analysis (a reverser without the running process
-    /// cannot know it). Pure and reorderable.
-    RootKey,
+    /// Word `w` (0..4) of the per-run 256-bit root secret, as an `i64`.
+    /// Supplied by the runtime (the server-minted session key online; a fixed
+    /// dev key locally), never a compile-time constant. It is the key material
+    /// that [`crate::secure`] cells are bound to. It lives in VM registers, not
+    /// in scannable memory, and is opaque to static analysis (a reverser
+    /// without the running process cannot know it). Pure and reorderable.
+    RootKey(u8),
 }
 
 impl Op {

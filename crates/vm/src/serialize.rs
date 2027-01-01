@@ -479,8 +479,9 @@ fn enc_operand(w: &mut Writer, o: &Operand) {
             w.u8(2);
             w.uvar(*g as u64);
         }
-        Operand::RootKey => {
+        Operand::RootKey(word) => {
             w.u8(3);
+            w.u8(*word);
         }
     }
 }
@@ -489,7 +490,7 @@ fn dec_operand(r: &mut Reader) -> Result<Operand, DecodeError> {
         0 => Operand::Slot(r.u32()?),
         1 => Operand::Imm(r.uvar()?),
         2 => Operand::GlobalAddr(r.u32()?),
-        3 => Operand::RootKey,
+        3 => Operand::RootKey(r.u8()?),
         t => return Err(DecodeError::BadTag("Operand", t)),
     })
 }

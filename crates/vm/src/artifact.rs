@@ -34,10 +34,10 @@ pub enum Operand {
     Slot(SlotId),
     Imm(u64),
     GlobalAddr(u32),
-    /// The per-run root secret, read from a VM register (never from memory).
-    /// Lowered from `unlang_ir::Op::RootKey`; it is the key material secure
-    /// cells bind to.
-    RootKey,
+    /// Word `w` (0..4) of the per-run 256-bit root secret, read from a VM
+    /// register (never from memory). Lowered from `unlang_ir::Op::RootKey`; it
+    /// is the key material secure cells bind to.
+    RootKey(u8),
 }
 
 /// A widened integer conversion / unary, carrying all widths explicitly so the

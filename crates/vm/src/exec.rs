@@ -32,10 +32,11 @@ pub struct Vm<'a, H: Host> {
     mem: Memory,
     host: &'a mut H,
     global_addrs: Vec<u64>,
-    /// Per-run root secret, supplied by the runtime. Read by `Operand::RootKey`;
-    /// kept here (a register), never in `mem`. Defaults to the insecure dev key;
-    /// production supplies the session key via [`Vm::with_root_key`].
-    root_key: u64,
+    /// Per-run 256-bit root secret, supplied by the runtime. Read word-wise by
+    /// `Operand::RootKey`; kept here (registers), never in `mem`. Defaults to
+    /// the insecure dev key; production supplies the session key via
+    /// [`Vm::with_root_key`].
+    root_key: [u64; 4],
     steps: u64,
     step_limit: u64,
 }
@@ -68,10 +69,11 @@ impl<'a, H: Host> Vm<'a, H> {
         self
     }
 
-    /// Set the per-run root secret (e.g. the server-minted session key). When
-    /// unset, the insecure [`unlang_ir::secure::DEV_ROOT_KEY`] is used.
-    pub fn with_root_key(mut self, key: u64) -> Self {
-        self.root_key = key;
+    /// Set the per-run 256-bit root secret (e.g. the server-minted session key)
+    /// from 32 little-endian bytes. When unset, the insecure
+    /// [`unlang_ir::secure::DEV_ROOT_KEY`] is used.
+    pub fn with_root_key(mut self, key: [u8; 32]) -> Self {
+        self.root_key = unlang_ir::secure::key_words(key);
         self
     }
 
@@ -235,12 +237,12 @@ impl<'a, H: Host> Vm<'a, H> {
 }
 
 #[inline]
-fn read(slots: &[u64], globals: &[u64], rk: u64, op: Operand) -> u64 {
+fn read(slots: &[u64], globals: &[u64], rk: [u64; 4], op: Operand) -> u64 {
     match op {
         Operand::Slot(s) => slots[s as usize],
         Operand::Imm(v) => v,
         Operand::GlobalAddr(gi) => globals[gi as usize],
-        Operand::RootKey => rk,
+        Operand::RootKey(w) => rk[w as usize],
     }
 }
 
