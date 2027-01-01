@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ir",
     "crates/rtcore",
+    "crates/guard",
     "crates/reference",
     "crates/vm",
     "crates/vmgen",
