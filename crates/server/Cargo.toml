@@ -9,5 +9,6 @@ description = "Transport-agnostic online-mode server: compiles, seals, and serve
 [dependencies]
 unlang-ir.workspace = true
 unlang-rtcore.workspace = true
+unlang-guard.workspace = true
 unlang-vm.workspace = true
 unlang-vmgen.workspace = true

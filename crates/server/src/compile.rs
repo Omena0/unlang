@@ -27,10 +27,32 @@ pub enum CompileError {
     UnknownProgram(String),
 }
 
+/// How hard to obfuscate a build. Chosen by the server from attestation
+/// strength, never by the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileProfile {
+    /// Full obfuscation stack — for clients with no hardware trust (the
+    /// fallback). Slower to start, maximally resistant to static/dynamic RE.
+    Hardened,
+    /// Stripped but un-obfuscated (near-native) — earned by a genuine TEE
+    /// attestation, where the enclave provides the isolation instead.
+    Attested,
+}
+
+impl CompileProfile {
+    fn gen_options(self, seed: u64) -> GenOptions {
+        match self {
+            CompileProfile::Hardened => GenOptions::production(seed),
+            CompileProfile::Attested => GenOptions::attested(seed),
+        }
+    }
+}
+
 /// Produces an [`Artifact`] for a request. The whole anti-RE value depends on
 /// this returning a *different* build each time (seed-driven diversity).
 pub trait Compiler: Send + Sync {
-    fn compile(&self, target: &CompileTarget) -> Result<Artifact, CompileError>;
+    fn compile(&self, target: &CompileTarget, profile: CompileProfile)
+        -> Result<Artifact, CompileError>;
 }
 
 /// Compiles from a fixed registry of named IR modules, lowering each request
@@ -66,7 +88,11 @@ impl Default for ModuleCompiler {
 }
 
 impl Compiler for ModuleCompiler {
-    fn compile(&self, target: &CompileTarget) -> Result<Artifact, CompileError> {
+    fn compile(
+        &self,
+        target: &CompileTarget,
+        profile: CompileProfile,
+    ) -> Result<Artifact, CompileError> {
         let module = self
             .modules
             .get(&target.program)
@@ -74,6 +100,6 @@ impl Compiler for ModuleCompiler {
         let seed = self
             .seed
             .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        Ok(lower_module(module, GenOptions::production(seed)))
+        Ok(lower_module(module, profile.gen_options(seed)))
     }
 }

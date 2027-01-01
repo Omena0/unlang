@@ -48,6 +48,19 @@ impl GenOptions {
             obfuscate: true,
         }
     }
+
+    /// An attested profile: stripped (no debug names) but **un-obfuscated**, for
+    /// a client whose TEE attestation proved hardware isolation + no debugger +
+    /// exact code. The enclave is the protection there, so the obfuscation stack
+    /// can be dropped for near-native speed. Clients that cannot attest get
+    /// [`GenOptions::production`] (the full stack) instead.
+    pub fn attested(seed: u64) -> Self {
+        GenOptions {
+            seed,
+            debug: false,
+            obfuscate: false,
+        }
+    }
 }
 
 /// Lower a whole module into a verifiable artifact.

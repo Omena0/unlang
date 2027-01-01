@@ -19,6 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 unlang-ir = { path = "crates/ir" }
 unlang-rtcore = { path = "crates/rtcore" }
+unlang-guard = { path = "crates/guard" }
 unlang-reference = { path = "crates/reference" }
 unlang-vm = { path = "crates/vm" }
 unlang-vmgen = { path = "crates/vmgen" }

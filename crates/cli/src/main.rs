@@ -238,66 +238,107 @@ fn bench(iters: u32) {
 /// custody key and run it — then show a banned client is refused.
 fn serve_demo() {
     use unlang_server::{
-        Attestation, BindOnFirstUse, ClientId, CompileTarget, DevKeyStore, FetchRequest, Hwid,
-        KeyStore, MemBanList, ModuleCompiler, NonEmptyAttestor, Server,
+        sign_quote, BindOnFirstUse, ClientId, CompileProfile, CompileTarget, DevKeyStore, EnvReport,
+        FetchRequest, Hwid, KeyStore, MemBanList, MockVendorAttestor, ModuleCompiler, QuotePayload,
+        Server,
     };
 
     const MASTER: u64 = 0xBADC_0FFEE;
+    // Shared dev "vendor" key + the measurement the server expects. In production
+    // the vendor signature is asymmetric (Intel DCAP / AMD KDS) and this key is
+    // never shared with clients.
+    const VKEY: [u8; 32] = [0x11; 32];
+    const MEAS: [u8; 32] = [0xAB; 32];
+
     let (module, _) = build_check();
     let server = Server::new(
         Box::new(ModuleCompiler::new().with("keycheck", module)),
         Box::new(DevKeyStore::new(MASTER)),
         Box::new(BindOnFirstUse::new()),
-        Box::new(NonEmptyAttestor),
+        Box::new(MockVendorAttestor::new(VKEY, vec![MEAS])),
         Box::new(MemBanList::new()),
     );
 
-    let req = FetchRequest {
-        client: ClientId::new("alice"),
-        hwid: Hwid("HW-ALICE".into()),
-        attestation: Attestation { quote: vec![1, 2, 3] },
-        target: CompileTarget::named("keycheck"),
+    // The enclave builds + signs a quote binding the server's nonce, the code
+    // measurement, and a client-collected EnvReport. Here we collect the *real*
+    // local environment via unlang-guard.
+    let build_req = |client: &str, hwid: &str, env: EnvReport| {
+        let c = ClientId::new(client);
+        let nonce = server.challenge(&c).nonce;
+        let payload = QuotePayload {
+            nonce,
+            measurement: MEAS,
+            env,
+            hwid: Hwid(hwid.into()),
+            platform: "linux-x86_64".into(),
+        };
+        FetchRequest {
+            client: c,
+            hwid: Hwid(hwid.into()),
+            attestation: sign_quote(&VKEY, &payload),
+            target: CompileTarget::named("keycheck"),
+        }
     };
 
-    println!("online-mode server demo (in-process):\n");
+    println!("online-mode attestation handshake demo (in-process):\n");
+
+    let local = unlang_guard::scan();
+    println!(
+        "  this machine: debugger={}, vm={}",
+        local.debugger_detected(),
+        local.vm_detected()
+    );
+
+    // Alice: a genuine enclave with a clean environment -> attested (fast) build.
+    let req = build_req("alice", "HW-ALICE", EnvReport::default());
     match server.handle_fetch(&req) {
         Ok(resp) => {
-            println!("  server -> alice: sealed artifact, {} bytes", resp.sealed.len());
-            // Client side: obtain the key from custody (here the same keystore)
-            // and unseal + run.
+            let profile = match resp.profile {
+                CompileProfile::Attested => "attested/fast (un-obfuscated)",
+                CompileProfile::Hardened => "hardened (full obfuscation)",
+            };
+            println!("  alice (clean enclave): served {} bytes, {profile}", resp.sealed.len());
             let key = DevKeyStore::new(MASTER).key_for(&req.client);
-            match unlang_vm::unseal(&resp.sealed, &key) {
-                Ok(artifact) => {
-                    let obs = unlang_vm::observe_entry(
-                        &artifact,
-                        &[Value::Int(3_735_928_559, IntWidth::I64)],
-                    );
-                    let ok = matches!(obs.ret, Some(Value::Bool(true)));
-                    println!("  alice unseals + runs check(0xDEADBEEF): {}", if ok { "ACCEPTED" } else { "WRONG" });
-                }
-                Err(e) => println!("  alice could not unseal: {e}"),
+            if let Ok(artifact) = unlang_vm::unseal(&resp.sealed, &key) {
+                let obs =
+                    unlang_vm::observe_entry(&artifact, &[Value::Int(3_735_928_559, IntWidth::I64)]);
+                let ok = matches!(obs.ret, Some(Value::Bool(true)));
+                println!("    unseals + runs check(0xDEADBEEF): {}", if ok { "ACCEPTED" } else { "WRONG" });
             }
         }
-        Err(e) => println!("  fetch refused: {e}"),
+        Err(e) => println!("  alice: refused ({e})"),
     }
 
-    // A client caught reverse-engineering is cut off.
-    server.report_reverse_engineering(ClientId::new("mallory"), "debugger/memory-dump detected");
-    let mal = FetchRequest {
-        client: ClientId::new("mallory"),
-        hwid: Hwid("HW-MAL".into()),
-        attestation: Attestation { quote: vec![9] },
+    // Bob: no enclave at all -> served the hardened fallback (still gets a key).
+    let bob = FetchRequest {
+        client: ClientId::new("bob"),
+        hwid: Hwid("HW-BOB".into()),
+        attestation: unlang_server::Attestation::none(),
         target: CompileTarget::named("keycheck"),
     };
+    match server.handle_fetch(&bob) {
+        Ok(resp) => println!(
+            "  bob (no enclave): served {} bytes, {}",
+            resp.sealed.len(),
+            if resp.profile == CompileProfile::Hardened { "hardened" } else { "attested" }
+        ),
+        Err(e) => println!("  bob: refused ({e})"),
+    }
+
+    // Mallory: a signed quote that admits a debugger -> denied AND banned, even
+    // though the signal is inside the (valid) signature.
+    let env_dbg = EnvReport { tracer_pid: Some(31337), ..Default::default() };
+    let mal = build_req("mallory", "HW-MAL", env_dbg);
     match server.handle_fetch(&mal) {
-        Ok(_) => println!("  mallory fetch: UNEXPECTEDLY served"),
-        Err(e) => println!("  mallory fetch: refused ({e})"),
+        Ok(_) => println!("  mallory (debugger): UNEXPECTEDLY served"),
+        Err(e) => println!("  mallory (debugger in signed quote): refused ({e}) -> now banned"),
     }
 
     println!(
-        "\n  seams exercised: compile (diversified per request), key custody,\n  \
-         attestation, HWID bind-on-first-use, banning. Each is a swappable trait;\n  \
-         a network front-end just calls Server::handle_fetch."
+        "\n  sequence: challenge(nonce) -> attest(verify signature + measurement)\n  \
+         -> nonce freshness -> env/guard policy (on SIGNED report) -> hwid -> compile\n  \
+         -> seal. A genuine attestation earns the fast build; others fall back to\n  \
+         the full obfuscation stack. Each step is a swappable trait."
     );
 }
 
