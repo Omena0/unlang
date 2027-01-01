@@ -23,6 +23,7 @@ mod security;
 mod instr;
 mod module;
 pub mod builder;
+pub mod secure;
 
 pub use ty::{FloatWidth, FuncType, IntWidth, Type};
 pub use security::SecurityLevel;
