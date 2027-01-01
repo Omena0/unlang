@@ -16,6 +16,7 @@ use unlang_vm::artifact::{
     Artifact, Control, GenMeta, GlobalInit, NanoOp, Operand, Program, ProgramId, State, StateId,
     SlotId, UnaryKind,
 };
+use unlang_vm::digest_program;
 
 /// Options controlling generation.
 #[derive(Clone, Copy)]
@@ -81,6 +82,17 @@ pub fn lower_module(module: &Module, opts: GenOptions) -> Artifact {
         }
     }
 
+    // Execution-integrity self-check: now that every program's code is final
+    // (lowered *and* obfuscated), compute each program's code digest and patch
+    // it into every `IntegrityDelta.expected` that targets it. At runtime the
+    // nano-op recomputes the digest of the target program's in-memory code and
+    // XORs it with `expected`, yielding 0 iff the code is byte-for-byte intact
+    // and a nonzero corrupting delta the moment it is patched. `digest_program`
+    // normalizes every `IntegrityDelta.expected` to 0 before hashing, so these
+    // writes cannot perturb the digests of programs that themselves hold
+    // integrity checks (breaking the self-reference fixpoint).
+    fill_integrity_deltas(&mut programs);
+
     let globals: Vec<GlobalInit> = module
         .globals
         .iter()
@@ -111,6 +123,40 @@ pub fn lower_module(module: &Module, opts: GenOptions) -> Artifact {
         globals,
         host_calls: module.host_calls.clone(),
         meta,
+    }
+}
+
+/// Patch every `IntegrityDelta.expected` with the final code digest of the
+/// program it targets. Digests are computed up front (independent of the
+/// `expected` fields, which `digest_program` zeroes) and only then written
+/// back, so the pass is order-independent and a program may legitimately
+/// check its own integrity.
+fn fill_integrity_deltas(programs: &mut [Program]) {
+    // Whether any integrity check exists at all — skip the digest pass
+    // entirely otherwise (the common case), so ordinary builds pay nothing.
+    let has_checks = programs.iter().any(|p| {
+        p.states
+            .iter()
+            .any(|s| matches!(s.effect, NanoOp::IntegrityDelta { .. }))
+    });
+    if !has_checks {
+        return;
+    }
+
+    let digests: Vec<u64> = programs.iter().map(digest_program).collect();
+
+    for p in programs.iter_mut() {
+        for st in p.states.iter_mut() {
+            if let NanoOp::IntegrityDelta {
+                program, expected, ..
+            } = &mut st.effect
+            {
+                // A target past the program table is a malformed build; fall
+                // back to 0 (the self-check then reports "intact"), matching
+                // the oracle, rather than panicking a release.
+                *expected = digests.get(program.0 as usize).copied().unwrap_or(0);
+            }
+        }
     }
 }
 
@@ -380,6 +426,16 @@ impl<'a> FnLowerer<'a> {
                         )
                     })
                     .collect(),
+            },
+            Op::IntegrityDelta(target) => NanoOp::IntegrityDelta {
+                dst: dst(),
+                program: ProgramId(target.0),
+                // Filled in by the post-lowering integrity fixup once every
+                // program's code has been generated (and obfuscated); see
+                // `fill_integrity_deltas`. Until then the self-check would
+                // read a stale/zero digest, so we leave the expected digest
+                // at 0 and patch it in a final pass.
+                expected: 0,
             },
         }
     }

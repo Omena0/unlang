@@ -196,6 +196,12 @@ impl FunctionBuilder {
         self.push(Some(Type::Int(IntWidth::I64)), Op::RootKey(w)).unwrap()
     }
 
+    /// Runtime self-check of function `target`'s generated code (see
+    /// [`crate::Op::IntegrityDelta`]): `0` if intact, nonzero `i64` if patched.
+    pub fn integrity_delta(&mut self, target: FuncRef) -> ValueId {
+        self.push(Some(Type::Int(IntWidth::I64)), Op::IntegrityDelta(target)).unwrap()
+    }
+
     pub fn iconst(&mut self, value: i64, width: IntWidth) -> ValueId {
         self.konst(Const::Int {
             value: (value as u64) & width.mask(),

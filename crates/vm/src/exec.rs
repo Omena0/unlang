@@ -231,6 +231,16 @@ impl<'a, H: Host> Vm<'a, H> {
                     slots[*d as usize] = r.map(|v| v.bits()).unwrap_or(0);
                 }
             }
+            NanoOp::IntegrityDelta {
+                dst,
+                program,
+                expected,
+            } => {
+                // Recompute the digest over our own live image and compare to
+                // the baked-in expected. Zero iff that program's code is intact.
+                let actual = crate::artifact::digest_program(self.artifact.program(*program));
+                slots[*dst as usize] = actual ^ *expected;
+            }
         }
         Ok(())
     }

@@ -12,8 +12,8 @@ pub mod seal;
 pub mod serialize;
 
 pub use artifact::{
-    Artifact, Control, GenMeta, GlobalInit, NanoOp, Operand, Program, ProgramId, State, StateId,
-    SlotId, UnaryKind,
+    digest_program, Artifact, Control, GenMeta, GlobalInit, NanoOp, Operand, Program, ProgramId,
+    State, StateId, SlotId, UnaryKind,
 };
 pub use exec::{Fault, Vm};
 pub use fault::FaultReporter;

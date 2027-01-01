@@ -627,6 +627,16 @@ fn enc_nanoop(w: &mut Writer, n: &NanoOp) {
                 enc_scalar(w, *s);
             });
         }
+        NanoOp::IntegrityDelta {
+            dst,
+            program,
+            expected,
+        } => {
+            w.u8(14);
+            w.uvar(*dst as u64);
+            w.uvar(program.0 as u64);
+            w.uvar(*expected);
+        }
     }
 }
 fn dec_nanoop(r: &mut Reader) -> Result<NanoOp, DecodeError> {
@@ -705,6 +715,11 @@ fn dec_nanoop(r: &mut Reader) -> Result<NanoOp, DecodeError> {
             dst: dec_opt(r, |r| r.u32())?,
             host: HostCallId(r.u32()?),
             args: dec_vec(r, |r| Ok((dec_operand(r)?, dec_scalar(r)?)))?,
+        },
+        14 => NanoOp::IntegrityDelta {
+            dst: r.u32()?,
+            program: ProgramId(r.u32()?),
+            expected: r.uvar()?,
         },
         t => return Err(DecodeError::BadTag("NanoOp", t)),
     })

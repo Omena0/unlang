@@ -196,6 +196,15 @@ pub enum Op {
     /// in scannable memory, and is opaque to static analysis (a reverser
     /// without the running process cannot know it). Pure and reorderable.
     RootKey(u8),
+    /// Runtime self-check: `0` if function `target`'s *generated code* is intact
+    /// in memory, a high-entropy nonzero `i64` if it was patched (a debugger/
+    /// cheat tool editing the flattened state machine after it was unsealed).
+    /// The generator bakes in the expected digest of the final (obfuscated)
+    /// code; the VM recomputes it over its own live image and returns the delta.
+    /// Fold it into a value or key so a patch corrupts results with no branch to
+    /// NOP. The oracle always sees `0` (an un-patched artifact is the spec), so
+    /// this lowers without breaking differential testing. Pure; reorderable.
+    IntegrityDelta(FuncRef),
 }
 
 impl Op {

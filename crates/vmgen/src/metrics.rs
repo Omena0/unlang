@@ -38,6 +38,7 @@ pub fn nanoop_name(op: &NanoOp) -> &'static str {
         NanoOp::PtrOffset { .. } => "ptr_offset",
         NanoOp::Call { .. } => "call",
         NanoOp::HostCall { .. } => "host_call",
+        NanoOp::IntegrityDelta { .. } => "integrity_delta",
     }
 }
 

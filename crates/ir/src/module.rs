@@ -206,6 +206,7 @@ impl fmt::Debug for Op {
             Op::Call { func, args } => write!(f, "call {func:?}{args:?}"),
             Op::HostCall { host, args } => write!(f, "hostcall {host:?}{args:?}"),
             Op::RootKey(w) => write!(f, "rootkey.{w}"),
+            Op::IntegrityDelta(t) => write!(f, "integrity_delta {t:?}"),
         }
     }
 }

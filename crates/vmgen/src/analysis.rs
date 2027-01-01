@@ -85,6 +85,8 @@ fn reads(effect: &NanoOp, out: &mut Vec<SlotId>) {
         }
         NanoOp::Call { args, .. } => args.iter().for_each(&mut push),
         NanoOp::HostCall { args, .. } => args.iter().for_each(|(o, _)| push(o)),
+        // Reads the target program's code (not any slot), so no slot reads.
+        NanoOp::IntegrityDelta { .. } => {}
     }
 }
 
@@ -103,6 +105,7 @@ fn write(effect: &NanoOp) -> Option<SlotId> {
         | NanoOp::Load { dst, .. }
         | NanoOp::PtrOffset { dst, .. } => Some(*dst),
         NanoOp::Call { dst, .. } | NanoOp::HostCall { dst, .. } => *dst,
+        NanoOp::IntegrityDelta { dst, .. } => Some(*dst),
     }
 }
 

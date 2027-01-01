@@ -141,6 +141,16 @@ pub enum NanoOp {
         host: HostCallId,
         args: Vec<(Operand, Scalar)>,
     },
+    /// Runtime self-check: `dst = digest(program) ^ expected`. `expected` is the
+    /// digest of `program`'s final (obfuscated) states, baked in at generation;
+    /// the VM recomputes the digest over its live image, so `dst == 0` iff that
+    /// program's code is intact in memory. Lowered from
+    /// `unlang_ir::Op::IntegrityDelta`.
+    IntegrityDelta {
+        dst: SlotId,
+        program: ProgramId,
+        expected: u64,
+    },
 }
 
 /// How a state transfers control after its effect runs.
@@ -211,4 +221,33 @@ impl Artifact {
     pub fn program(&self, id: ProgramId) -> &Program {
         &self.programs[id.0 as usize]
     }
+}
+
+/// Deterministic structural digest of a program's generated code — the value a
+/// [`NanoOp::IntegrityDelta`] checks. Covers every state's effect and control
+/// (so any edit to an op, operand, or branch target changes it), plus the slot
+/// count, entry and parameters. An [`NanoOp::IntegrityDelta`]'s own `expected`
+/// field is normalised to `0` while hashing, so baking the expected value in
+/// does not change the digest (breaking the self-reference). The generator and
+/// the VM call this same function, so their digests agree bit-for-bit.
+pub fn digest_program(p: &Program) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    p.n_slots.hash(&mut h);
+    p.entry.hash(&mut h);
+    p.param_slots.hash(&mut h);
+    for s in &p.states {
+        let effect = match &s.effect {
+            NanoOp::IntegrityDelta { dst, program, .. } => NanoOp::IntegrityDelta {
+                dst: *dst,
+                program: *program,
+                expected: 0,
+            },
+            other => other.clone(),
+        };
+        // Debug captures every field of the effect and control.
+        format!("{effect:?}|{:?}", s.control).hash(&mut h);
+    }
+    h.finish()
 }

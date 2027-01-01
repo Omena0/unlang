@@ -547,6 +547,83 @@ fn secure_cell_tamper_corrupts_without_a_branch() {
     assert_verified(verify_random(&m, &a, r, 300, 0x1357));
 }
 
+// ---- execution-integrity self-check ---------------------------------------
+
+/// Returns `(module, guarded_entry, target)`. `target` is a protected function
+/// whose generated code is digested; `guarded` (the entry) returns
+/// `(p0 + p1) ^ integrity_delta(target)`. On an intact build the delta is `0`,
+/// so the check is transparent; patch `target`'s code in RAM and the delta
+/// avalanches into the result with no branch to NOP.
+fn build_integrity_guarded() -> (Module, FuncRef, FuncRef) {
+    use unlang_ir::builder::shorthand::I64 as TI64;
+    let mut m = ModuleBuilder::new("integrity");
+
+    // The protected function. It is never *called* here — only its code is
+    // measured — so patching it changes the digest without changing control.
+    let mut t = m.begin_func("target", &[TI64], TI64, SecurityLevel::Secure);
+    let tp = t.params()[0];
+    let k = t.iconst(0x1234, IntWidth::I64);
+    let ts = t.int_bin(IntBinOp::Add, tp, k);
+    t.ret(Some(ts));
+    let target = m.finish_func(t);
+
+    let mut f = m.begin_func("guarded", &[TI64, TI64], TI64, SecurityLevel::Secure);
+    let p = f.params();
+    let sum = f.int_bin(IntBinOp::Add, p[0], p[1]);
+    let delta = f.integrity_delta(target);
+    let out = f.int_bin(IntBinOp::Xor, sum, delta);
+    f.ret(Some(out));
+    let guarded = m.finish_func(f);
+    m.set_entry(guarded);
+    (m.finish(), guarded, target)
+}
+
+#[test]
+fn integrity_check_is_transparent_when_code_is_intact() {
+    let (m, guarded, _target) = build_integrity_guarded();
+    // delta == 0 on an unmodified build, plain and obfuscated: 1000 ^ 337 ... no,
+    // 1000 + 337 = 1337, XOR 0 = 1337.
+    for a in [gen(&m), gen_obf(&m, 0x11)] {
+        let obs = vm::observe(&a, ProgramId(guarded.0), &[i64v(1000), i64v(337)]);
+        assert_eq!(
+            obs.ret,
+            Some(i64v(1337)),
+            "intact integrity check must contribute a zero delta"
+        );
+    }
+    // And it matches the oracle (which defines delta == 0) across random inputs,
+    // so the self-check preserves differential parity.
+    let plain = gen(&m);
+    assert_verified(verify_random(&m, &plain, guarded, 300, 0xAAA));
+    let obf = gen_obf(&m, 0x22);
+    assert_verified(verify_random(&m, &obf, guarded, 300, 0xBBB));
+}
+
+#[test]
+fn integrity_check_detects_in_memory_code_patch() {
+    use unlang_vm::artifact::{Control, NanoOp, State};
+    let (m, guarded, target) = build_integrity_guarded();
+    let mut a = gen_obf(&m, 0x33);
+
+    let clean = vm::observe(&a, ProgramId(guarded.0), &[i64v(1000), i64v(337)]);
+    assert_eq!(clean.ret, Some(i64v(1337)), "baseline must be transparent");
+
+    // Simulate an attacker patching the protected function's code in RAM
+    // (inserting a hook / NOP sled). The digest the generator baked in no longer
+    // matches the live code, so integrity_delta becomes nonzero and corrupts the
+    // guarded result — there is no branch anywhere to disable.
+    a.programs[target.0 as usize].states.push(State {
+        effect: NanoOp::Nop,
+        control: Control::Halt,
+    });
+
+    let patched = vm::observe(&a, ProgramId(guarded.0), &[i64v(1000), i64v(337)]);
+    assert_ne!(
+        patched.ret, clean.ret,
+        "in-memory code patch slipped past the integrity self-check"
+    );
+}
+
 fn hash_ref_test(x: u64) -> u64 {
     let mut h = x ^ 0x9E37_79B9_7F4A_7C15;
     h = h.wrapping_mul(h);

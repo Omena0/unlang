@@ -634,6 +634,18 @@ fn remap_effect_slots(effect: &NanoOp, map: &[u32]) -> NanoOp {
             host,
             args: args.into_iter().map(|(o, k)| (mo(o, map), k)).collect(),
         },
+        // `program` and `expected` are not slots; only `dst` is remapped. The
+        // expected digest is patched after all obfuscation (see
+        // `fill_integrity_deltas`), so it is irrelevant here and carried as-is.
+        NanoOp::IntegrityDelta {
+            dst,
+            program,
+            expected,
+        } => NanoOp::IntegrityDelta {
+            dst: ms(dst, map),
+            program,
+            expected,
+        },
     }
 }
 

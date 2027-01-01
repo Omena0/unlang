@@ -238,6 +238,9 @@ impl<'a, H: Host> Interpreter<'a, H> {
                 self.host.call(*host, decl, &argv, &mut self.mem)
             }
             Op::RootKey(w) => Some(Value::Int(self.root_key[*w as usize], IntWidth::I64)),
+            // An un-patched artifact is the spec: the oracle always sees zero
+            // delta, so integrity-checked programs verify against it unchanged.
+            Op::IntegrityDelta(_) => Some(Value::Int(0, IntWidth::I64)),
         };
         let _ = func;
         Ok(v)
