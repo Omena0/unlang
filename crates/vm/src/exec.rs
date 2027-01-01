@@ -32,6 +32,10 @@ pub struct Vm<'a, H: Host> {
     mem: Memory,
     host: &'a mut H,
     global_addrs: Vec<u64>,
+    /// Per-run root secret, supplied by the runtime. Read by `Operand::RootKey`;
+    /// kept here (a register), never in `mem`. Defaults to the insecure dev key;
+    /// production supplies the session key via [`Vm::with_root_key`].
+    root_key: u64,
     steps: u64,
     step_limit: u64,
 }
@@ -53,6 +57,7 @@ impl<'a, H: Host> Vm<'a, H> {
             mem,
             host,
             global_addrs,
+            root_key: unlang_ir::secure::DEV_ROOT_KEY,
             steps: 0,
             step_limit: 50_000_000,
         }
@@ -60,6 +65,13 @@ impl<'a, H: Host> Vm<'a, H> {
 
     pub fn with_step_limit(mut self, limit: u64) -> Self {
         self.step_limit = limit;
+        self
+    }
+
+    /// Set the per-run root secret (e.g. the server-minted session key). When
+    /// unset, the insecure [`unlang_ir::secure::DEV_ROOT_KEY`] is used.
+    pub fn with_root_key(mut self, key: u64) -> Self {
+        self.root_key = key;
         self
     }
 
@@ -92,6 +104,7 @@ impl<'a, H: Host> Vm<'a, H> {
             slots[*slot as usize] = *bits;
         }
 
+        let rk = self.root_key;
         let mut state = prog.entry;
         loop {
             self.steps += 1;
@@ -103,14 +116,14 @@ impl<'a, H: Host> Vm<'a, H> {
             match &st.control {
                 Control::Next(n) => state = *n,
                 Control::Branch { cond, nz, z } => {
-                    state = if read(&slots, &self.global_addrs, *cond) != 0 {
+                    state = if read(&slots, &self.global_addrs, rk, *cond) != 0 {
                         *nz
                     } else {
                         *z
                     };
                 }
                 Control::Ret(v) => {
-                    return Ok(v.map(|op| read(&slots, &self.global_addrs, op)));
+                    return Ok(v.map(|op| read(&slots, &self.global_addrs, rk, op)));
                 }
                 Control::Halt => return Ok(None),
             }
@@ -119,9 +132,10 @@ impl<'a, H: Host> Vm<'a, H> {
 
     fn run_effect(&mut self, op: &NanoOp, slots: &mut [u64]) -> Result<(), Fault> {
         let g = &self.global_addrs;
+        let rk = self.root_key;
         match op {
             NanoOp::Nop => {}
-            NanoOp::Move { dst, src } => slots[*dst as usize] = read(slots, g, *src),
+            NanoOp::Move { dst, src } => slots[*dst as usize] = read(slots, g, rk, *src),
             NanoOp::IntBin {
                 dst,
                 op,
@@ -129,7 +143,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 a,
                 b,
             } => {
-                let r = rt::int_bin(*op, read(slots, g, *a), read(slots, g, *b), *width);
+                let r = rt::int_bin(*op, read(slots, g, rk, *a), read(slots, g, rk, *b), *width);
                 slots[*dst as usize] = r;
             }
             NanoOp::FloatBin {
@@ -139,7 +153,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 a,
                 b,
             } => {
-                let r = rt::float_bin(*op, read(slots, g, *a), read(slots, g, *b), *width);
+                let r = rt::float_bin(*op, read(slots, g, rk, *a), read(slots, g, rk, *b), *width);
                 slots[*dst as usize] = r;
             }
             NanoOp::ICmp {
@@ -149,7 +163,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 a,
                 b,
             } => {
-                let r = rt::int_cmp(*op, read(slots, g, *a), read(slots, g, *b), *width);
+                let r = rt::int_cmp(*op, read(slots, g, rk, *a), read(slots, g, rk, *b), *width);
                 slots[*dst as usize] = r as u64;
             }
             NanoOp::FCmp {
@@ -159,30 +173,30 @@ impl<'a, H: Host> Vm<'a, H> {
                 a,
                 b,
             } => {
-                let r = rt::float_cmp(*op, read(slots, g, *a), read(slots, g, *b), *width);
+                let r = rt::float_cmp(*op, read(slots, g, rk, *a), read(slots, g, rk, *b), *width);
                 slots[*dst as usize] = r as u64;
             }
             NanoOp::Unary { dst, kind, a } => {
-                let x = read(slots, g, *a);
+                let x = read(slots, g, rk, *a);
                 slots[*dst as usize] = eval_unary(*kind, x);
             }
             NanoOp::Select { dst, cond, a, b } => {
-                slots[*dst as usize] = if read(slots, g, *cond) != 0 {
-                    read(slots, g, *a)
+                slots[*dst as usize] = if read(slots, g, rk, *cond) != 0 {
+                    read(slots, g, rk, *a)
                 } else {
-                    read(slots, g, *b)
+                    read(slots, g, rk, *b)
                 };
             }
             NanoOp::Alloca { dst, size } => {
                 slots[*dst as usize] = self.mem.alloc(*size);
             }
             NanoOp::Load { dst, addr, kind } => {
-                let a = read(slots, g, *addr);
+                let a = read(slots, g, rk, *addr);
                 slots[*dst as usize] = self.mem.load_scalar(a, *kind)?.bits();
             }
             NanoOp::Store { addr, value, kind } => {
-                let a = read(slots, g, *addr);
-                let v = read(slots, g, *value);
+                let a = read(slots, g, rk, *addr);
+                let v = read(slots, g, rk, *value);
                 self.mem.store_scalar(a, v, *kind)?;
             }
             NanoOp::PtrOffset {
@@ -192,13 +206,13 @@ impl<'a, H: Host> Vm<'a, H> {
                 stride,
                 index_width,
             } => {
-                let base = read(slots, g, *base) as i64;
-                let idx = rt::sext(read(slots, g, *index), *index_width);
+                let base = read(slots, g, rk, *base) as i64;
+                let idx = rt::sext(read(slots, g, rk, *index), *index_width);
                 let addr = base.wrapping_add(idx.wrapping_mul(*stride as i64));
                 slots[*dst as usize] = addr as u64;
             }
             NanoOp::Call { dst, callee, args } => {
-                let argv: Vec<u64> = args.iter().map(|o| read(slots, g, *o)).collect();
+                let argv: Vec<u64> = args.iter().map(|o| read(slots, g, rk, *o)).collect();
                 let r = self.run_bits(*callee, &argv)?;
                 if let Some(d) = dst {
                     slots[*d as usize] = r.unwrap_or(0);
@@ -207,7 +221,7 @@ impl<'a, H: Host> Vm<'a, H> {
             NanoOp::HostCall { dst, host, args } => {
                 let vals: Vec<Value> = args
                     .iter()
-                    .map(|(o, kind)| kind.value_from_bits(read(slots, g, *o)))
+                    .map(|(o, kind)| kind.value_from_bits(read(slots, g, rk, *o)))
                     .collect();
                 let decl = &self.artifact.host_calls[host.0 as usize];
                 let r = self.host.call(*host, decl, &vals, &mut self.mem);
@@ -221,11 +235,12 @@ impl<'a, H: Host> Vm<'a, H> {
 }
 
 #[inline]
-fn read(slots: &[u64], globals: &[u64], op: Operand) -> u64 {
+fn read(slots: &[u64], globals: &[u64], rk: u64, op: Operand) -> u64 {
     match op {
         Operand::Slot(s) => slots[s as usize],
         Operand::Imm(v) => v,
         Operand::GlobalAddr(gi) => globals[gi as usize],
+        Operand::RootKey => rk,
     }
 }
 

@@ -70,6 +70,14 @@ use crate::builder::FunctionBuilder;
 use crate::builder::shorthand::I64;
 use crate::{Const, IntBinOp, IntWidth, ValueId};
 
+/// The local/dev per-run root key. **Insecure by design**: a fixed, public
+/// constant used only for local runs and differential testing, where the VM and
+/// the reference oracle must agree. In production the runtime replaces it with
+/// the server-minted session key (`Vm::with_root_key` / `Interpreter::with_root_key`),
+/// which never ships inside the artifact. See the `security-model-integrity`
+/// design note on authority and key custody.
+pub const DEV_ROOT_KEY: u64 = 0xD15E_A5ED_0DDB_A11;
+
 /// Per-cell keystream salt (domain separation for the confidentiality keystream).
 pub const SALT_KS: u64 = 0x5EC0_FFEE_D1CE_5A17;
 /// Per-cell tag salt (domain separation for the integrity tag).

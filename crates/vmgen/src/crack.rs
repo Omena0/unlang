@@ -299,7 +299,10 @@ pub fn crack(a: &Artifact, pid: ProgramId) -> CrackResult {
         match o {
             Operand::Slot(s) => Some(slots[*s as usize].clone()),
             Operand::Imm(v) => Some(C(*v)),
-            Operand::GlobalAddr(_) => None,
+            // The per-run secret is unknowable to a static attacker: modelling it
+            // as an unresolved value is exactly right — a cell bound to it cannot
+            // be symbolically folded without running the keyed process.
+            Operand::GlobalAddr(_) | Operand::RootKey => None,
         }
     };
 

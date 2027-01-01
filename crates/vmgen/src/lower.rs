@@ -277,6 +277,10 @@ impl<'a> FnLowerer<'a> {
                 dst: dst(),
                 src: const_operand(c),
             },
+            Op::RootKey => NanoOp::Move {
+                dst: dst(),
+                src: Operand::RootKey,
+            },
             Op::Unary(u, a) => NanoOp::Unary {
                 dst: dst(),
                 kind: self.unary_kind(*u, *a),

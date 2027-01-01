@@ -492,6 +492,48 @@ fn build_secure_tamper() -> (Module, FuncRef) {
     (m.finish(), rf)
 }
 
+/// `fn(value) -> i64`: like `build_secure_roundtrip`, but the key comes from the
+/// runtime via the `RootKey` intrinsic (the realistic path — the caller never
+/// supplies the key), not from a parameter.
+fn build_secure_rooted() -> (Module, FuncRef) {
+    use unlang_ir::builder::shorthand::I64 as TI64;
+    use unlang_ir::secure::{emit_secure_load, emit_secure_store};
+    use unlang_ir::Type;
+    let mut m = ModuleBuilder::new("scell_rooted");
+    let mut f = m.begin_func("rooted", &[TI64], TI64, SecurityLevel::Secure);
+    let value = f.params()[0];
+    let key = f.root_key();
+    let cell = f.alloca(Type::array(TI64, 2));
+    emit_secure_store(&mut f, key, cell, SCELL_NONCE, value);
+    let got = emit_secure_load(&mut f, key, cell, SCELL_NONCE);
+    f.ret(Some(got));
+    let rf = m.finish_func(f);
+    m.set_entry(rf);
+    (m.finish(), rf)
+}
+
+#[test]
+fn secure_cell_binds_to_the_runtime_root_key() {
+    use unlang_rtcore::BuiltinHost;
+    use unlang_vm::Vm;
+    let (m, r) = build_secure_rooted();
+    let a = gen_obf(&m, 0x4217);
+
+    // Round-trips under the default (dev) key, and the oracle agrees — the
+    // RootKey intrinsic lowers and runs correctly through the mangled gadget.
+    assert_verified(verify_random(&m, &a, r, 300, 0x9E1));
+
+    // And it round-trips under *any* runtime-supplied session key: the cell is
+    // bound to whatever key the VM holds, which is how a server hands each
+    // client its own per-session encoding with no key in the artifact.
+    for key in [0u64, 1, 0xDEAD_BEEF_CAFE, u64::MAX] {
+        let mut host = BuiltinHost::new();
+        let mut vm = Vm::new(&a, &mut host).with_root_key(key);
+        let ret = vm.run_typed(ProgramId(r.0), &[i64v(1000)]).unwrap();
+        assert_eq!(ret, Some(i64v(1000)), "rooted cell failed under key {key:#x}");
+    }
+}
+
 #[test]
 fn secure_cell_round_trips_on_vm_and_oracle() {
     let (m, r) = build_secure_roundtrip();

@@ -34,6 +34,8 @@ pub struct Interpreter<'a, H: Host> {
     host: &'a mut H,
     /// GlobalRef index -> base address.
     globals: Vec<u64>,
+    /// Per-run root secret (see `Op::RootKey`); defaults to the insecure dev key.
+    root_key: u64,
     steps: u64,
     step_limit: u64,
 }
@@ -56,6 +58,7 @@ impl<'a, H: Host> Interpreter<'a, H> {
             mem,
             host,
             globals,
+            root_key: unlang_ir::secure::DEV_ROOT_KEY,
             steps: 0,
             step_limit: 50_000_000,
         }
@@ -63,6 +66,12 @@ impl<'a, H: Host> Interpreter<'a, H> {
 
     pub fn with_step_limit(mut self, limit: u64) -> Self {
         self.step_limit = limit;
+        self
+    }
+
+    /// Set the per-run root secret, to match a VM run under `with_root_key`.
+    pub fn with_root_key(mut self, key: u64) -> Self {
+        self.root_key = key;
         self
     }
 
@@ -227,6 +236,7 @@ impl<'a, H: Host> Interpreter<'a, H> {
                 let decl = &self.module.host_calls[host.0 as usize];
                 self.host.call(*host, decl, &argv, &mut self.mem)
             }
+            Op::RootKey => Some(Value::Int(self.root_key, IntWidth::I64)),
         };
         let _ = func;
         Ok(v)

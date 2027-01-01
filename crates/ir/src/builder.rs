@@ -188,6 +188,12 @@ impl FunctionBuilder {
         self.push(Some(ty), Op::Const(c)).unwrap()
     }
 
+    /// The per-run root secret (`i64`), supplied by the runtime. See
+    /// [`crate::Op::RootKey`]. Use it as the key for [`crate::secure`] cells.
+    pub fn root_key(&mut self) -> ValueId {
+        self.push(Some(Type::Int(IntWidth::I64)), Op::RootKey).unwrap()
+    }
+
     pub fn iconst(&mut self, value: i64, width: IntWidth) -> ValueId {
         self.konst(Const::Int {
             value: (value as u64) & width.mask(),
